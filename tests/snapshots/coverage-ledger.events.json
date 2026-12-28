@@ -97,28 +97,71 @@
       }
     },
     {
-      "name": "report_proof_attached",
+      "name": "report_disputed",
       "topics": [
-        "report_proof_attached",
+        "report_disputed",
         "<contract>",
-        3
+        1700000000
       ],
       "data": {
-        "proof_hash": "<bytes32>",
-        "reporter": "<account>"
+        "bond": 50000000,
+        "disputer": "<account>",
+        "hold_until_ledger": 18280
       }
     },
     {
-      "name": "report_challenged",
+      "name": "dispute_bond_settled",
       "topics": [
-        "report_challenged",
+        "dispute_bond_settled",
         "<contract>",
-        3
+        1700000000
       ],
       "data": {
-        "challenged_at": 1700604801,
-        "challenger": "<account>",
-        "reporter": "<account>"
+        "amount": 50000000,
+        "disputer": "<account>",
+        "refunded": "False"
+      }
+    },
+    {
+      "name": "dispute_resolved",
+      "topics": [
+        "dispute_resolved",
+        "<contract>",
+        1700000000
+      ],
+      "data": {}
+    },
+    {
+      "name": "subscription_config_set",
+      "topics": [
+        "subscription_config_set"
+      ],
+      "data": {
+        "fee": 10000000,
+        "period": 86400,
+        "token": "<contract>"
+      }
+    },
+    {
+      "name": "watcher_subscribed",
+      "topics": [
+        "watcher_subscribed",
+        "<account>"
+      ],
+      "data": {
+        "expires_at": 1700086400,
+        "fee": 10000000
+      }
+    },
+    {
+      "name": "subscription_renewed",
+      "topics": [
+        "subscription_renewed",
+        "<account>"
+      ],
+      "data": {
+        "expires_at": 1700172801,
+        "fee": 10000000
       }
     },
     {

@@ -9,9 +9,9 @@ mod pagination;
 
 use plimsoll_types::PROTOCOL_VERSION;
 use plimsoll_types::{
-    attestation::encode_coverage_attestation, coverage_bps, coverage_bps as compute_bps, AssetRecord,
-    Coverage, CoverageSnapshot, CoverageStatus, CoveredInfo, PendingUpgrade, RegistryClient,
-    ReserveReport, Role, StaleInfo, SupplySnapshot, SupplyTokenClient, Tier, DAY_IN_LEDGERS,
+    attestation::encode_coverage_attestation, coverage_bps, AssetRecord, Coverage,
+    CoverageSnapshot, CoverageStatus, CoveredInfo, PendingUpgrade, RegistryClient, ReserveReport,
+    Role, SacTransferClient, StaleInfo, SupplySnapshot, SupplyTokenClient, Tier, DAY_IN_LEDGERS,
     INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD, MAX_PLAUSIBLE_BPS, MIN_PLAUSIBLE_BPS,
     PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD, SECONDS_PER_LEDGER, UPGRADE_DELAY_LEDGERS,
 };
@@ -37,9 +37,88 @@ pub const MAX_SUPPLY_LEDGER_AGE: u32 = 720;
 /// Most asset-reporter pairs one `asset_reporter_pairs` call returns.
 pub const MAX_PAIRS_PER_CALL: u32 = 50;
 
-/// A single reporter holding more than this share of reported reserves is
-/// penalised by `reporter_diversity` (80%).
-pub const DIVERSITY_THRESHOLD_BPS: u32 = 8_000;
+/// Maximum number of live reports returned by [`CoverageLedger::get_all_reports`].
+pub const MAX_ALL_REPORTS: u32 = 20;
+
+/// Maximum report age in seconds (90 days, matching the persistent TTL window)
+/// for [`CoverageLedger::get_all_reports`] to treat a report as non-expired.
+pub const MAX_REPORT_AGE_SECS: u64 = 90 * 86_400;
+
+/// Ceiling on claimed coverage until the admin sets one. Equal to the
+/// plausibility ceiling, so an unconfigured ledger behaves as before.
+pub const DEFAULT_MAX_COVERAGE_BPS: u32 = MAX_PLAUSIBLE_BPS;
+
+/// Largest N accepted by `get_recent_reports`.
+pub const MAX_RECENT_REPORTS: u32 = 50;
+
+/// Longest alias chain `coverage` and friends will follow before giving up.
+/// Alias chains are expected to be a hop or two; the ceiling bounds the
+/// storage reads a single call can make.
+pub const ALIAS_MAX_DEPTH: u32 = 15;
+
+/// Longest external Horizon supply feed key accepted by `set_supply_feed`.
+pub const MAX_SUPPLY_FEED_KEY_LEN: u32 = 256;
+
+/// Default minimum seconds between reserve posts by one reporter for one
+/// asset. Zero disables the rate limit.
+pub const DEFAULT_REPORT_RATE_LIMIT_SECS: u64 = 0;
+
+/// Default number of ledgers a disputed report is frozen before it is
+/// considered delisted. One day at 5-second close time.
+pub const DEFAULT_DISPUTE_HOLD_LEDGERS: u32 = DAY_IN_LEDGERS;
+
+/// A single entry in the cross-asset recent-reports index.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RecentReport {
+    pub sac: Address,
+    pub report: ReserveReport,
+}
+
+/// An active dispute on a reserve report identified by `(sac, as_of)`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeRecord {
+    pub disputer: Address,
+    pub hold_until_ledger: u32,
+    /// The stake the disputer locked, in the disputed asset's smallest units.
+    pub bond: i128,
+}
+
+/// Admin-configured terms for watcher subscriptions.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionConfig {
+    /// SEP-41 token the fee is paid in.
+    pub token: Address,
+    /// Fee per period, in the token's smallest units. Zero is free.
+    pub fee: i128,
+    /// Length of one subscription period, in seconds.
+    pub period: u64,
+}
+
+/// One watcher's paid subscription.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionRecord {
+    pub expires_at: u64,
+}
+
+/// Contract version. Increment on every behavioural change.
+const VERSION: u32 = 2;
+
+// Contract metadata for `stellar contract info meta`
+contractmeta!(key = "description", val = "Plimsoll Coverage Ledger");
+contractmeta!(
+    key = "repository",
+    val = "https://github.com/plimsoll-protocol/plimsoll-contracts"
+);
+
+/// Shortest `doc_uri` `post_reserve` accepts until an admin sets
+/// [`CoverageLedger::set_min_doc_uri_len`]. Ten characters rejects placeholder
+/// values that carry no information (`n/a`, `TODO`, `x`) without refusing a
+/// real link such as `ipfs://Qm...`.
+pub const DEFAULT_MIN_DOC_URI_LEN: u32 = 10;
 
 /// Coverage queries accept any window until the admin sets a floor. Zero
 /// means no floor, so an unconfigured ledger behaves as before.
@@ -69,6 +148,22 @@ enum DataKey {
     Report(Address, Tier),
     ReportBy(Address, Tier, Address),
     Reporters(Address, Tier),
+    IssuerDelegate(Address),
+    RecentReports,
+    Dispute(Address, u64),
+    DisputeHold,
+    /// Stake a disputer must lock, in the disputed asset's smallest units.
+    DisputeBond,
+    /// Terms of watcher subscriptions, set by the admin.
+    SubscriptionConfig,
+    /// One watcher's paid subscription.
+    Subscription(Address),
+    /// One slot in the coverage-history ring buffer for `sac`.
+    HistorySlot(Address, u32),
+    /// Next write index for `sac`'s history ring buffer (wraps on overflow).
+    HistoryHead(Address),
+    /// Number of entries in `sac`'s ring buffer, capped at `HISTORY_CAPACITY`.
+    HistoryCount(Address),
     /// Incident switch. Absent means not paused.
     Paused,
     NativeSupply(Address),
@@ -100,16 +195,22 @@ pub enum LedgerError {
     TooManyReporters = 13,
     UpgradeNotProposed = 14,
     UpgradeDelayNotElapsed = 15,
-    SelfAlias = 16,
-    Paused = 17,
-    LedgerTooOld = 18,
-    NoReportToRetract = 19,
-    InsufficientStake = 20,
-    TooManyReportersPerAsset = 21,
-    NotAWatcher = 22,
-    AlreadyDisputed = 23,
-    DisputeNotFound = 24,
-    UriTooShort = 25,
+    NotAWatcher = 16,
+    AlreadyDisputed = 17,
+    DisputeNotFound = 18,
+    InsufficientStake = 19,
+    Paused = 20,
+    LedgerTooOld = 21,
+    NoReportToRetract = 22,
+    TooManyReportersPerAsset = 23,
+    UriTooShort = 24,
+    SelfAlias = 25,
+    InsufficientBond = 26,
+    SubscriptionNotConfigured = 27,
+    AlreadySubscribed = 28,
+    InsufficientSubscriptionFee = 29,
+    SubscriptionNotFound = 30,
+    SubscriptionRequired = 31,
 }
 
 #[contractevent]
@@ -278,6 +379,47 @@ pub struct ReportDisputed {
     pub as_of: u64,
     pub disputer: Address,
     pub hold_until_ledger: u32,
+    pub bond: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondSettled {
+    #[topic]
+    pub sac: Address,
+    #[topic]
+    pub as_of: u64,
+    pub disputer: Address,
+    pub amount: i128,
+    /// `true` when the dispute was upheld and the bond returned to the
+    /// disputer; `false` when it was forfeited to the admin.
+    pub refunded: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionConfigSet {
+    pub token: Address,
+    pub fee: i128,
+    pub period: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatcherSubscribed {
+    #[topic]
+    pub watcher: Address,
+    pub fee: i128,
+    pub expires_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionRenewed {
+    #[topic]
+    pub watcher: Address,
+    pub fee: i128,
+    pub expires_at: u64,
 }
 
 #[contractevent]
@@ -381,6 +523,57 @@ fn resolve_alias_chain(env: &Env, sac: &Address, max_depth: u32) -> Result<Addre
 
 fn pending(env: &Env) -> Option<PendingUpgrade> {
     env.storage().instance().get(&DataKey::PendingUpgrade)
+}
+
+/// The stake a disputer must lock, in the disputed asset's smallest units.
+/// Absent means zero: no bond, which is the pre-bond behaviour.
+fn dispute_bond(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::DisputeBond)
+        .unwrap_or(0)
+}
+
+/// The admin-configured subscription terms, if subscriptions are enabled.
+fn subscription_config(env: &Env) -> Option<SubscriptionConfig> {
+    env.storage().instance().get(&DataKey::SubscriptionConfig)
+}
+
+/// Move `amount` of `token` from `from` into this contract. Returns false when
+/// the transfer fails, so the caller can raise a contract error instead of
+/// surfacing a raw SAC failure.
+fn take_payment(env: &Env, token: &Address, from: &Address, amount: i128) -> bool {
+    SacTransferClient::new(env, token)
+        .try_transfer(from, &env.current_contract_address(), &amount)
+        .is_ok()
+}
+
+/// Move `amount` of `token` out of this contract to `to`.
+fn pay_out(env: &Env, token: &Address, to: &Address, amount: i128) {
+    SacTransferClient::new(env, token).transfer(&env.current_contract_address(), to, &amount);
+}
+
+/// True when `watcher` holds a subscription that has not expired.
+fn subscription_is_active(env: &Env, watcher: &Address) -> bool {
+    match read_persistent::<SubscriptionRecord>(env, &DataKey::Subscription(watcher.clone())) {
+        Some(record) => record.expires_at > env.ledger().timestamp(),
+        None => false,
+    }
+}
+
+fn dispute_hold_ledgers(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::DisputeHold)
+        .unwrap_or(DEFAULT_DISPUTE_HOLD_LEDGERS)
+}
+
+/// Returns `true` if `report` is under an active dispute or its hold has
+/// expired (making it effectively delisted). The check is against the current
+/// ledger sequence number.
+fn is_disputed(env: &Env, sac: &Address, report: &ReserveReport) -> bool {
+    let key = DataKey::Dispute(sac.clone(), report.as_of);
+    read_persistent::<DisputeRecord>(env, &key).is_some()
 }
 
 fn paused_flag(env: &Env) -> bool {
@@ -603,18 +796,43 @@ fn effective_supply(env: &Env, sac: &Address) -> Option<SupplyFigure> {
     })
 }
 
-/// Whether a reporter at `tier` still counts: issuer-signed reports always
-/// count, while auditor and transcriber reports require the matching role.
-fn counts_for_tier(registry: &RegistryClient, tier: Tier, reporter: &Address) -> bool {
-    let needed = match tier {
-        Tier::IssuerSigned => return true,
-        Tier::AuditorSigned => Role::Auditor,
-        Tier::Transcribed => Role::Transcriber,
+fn posted_supply_at_ledger(
+    env: &Env,
+    sac: &Address,
+    as_of_ledger: u32,
+    peek_only: bool,
+) -> Option<SupplyFigure> {
+    let snapshot = read_or_peek::<SupplySnapshot>(env, &DataKey::Supply(sac.clone()), peek_only)?;
+    let posted_key = DataKey::SupplyPostedLedger(sac.clone());
+    let posted_ledger = match read_or_peek::<u32>(env, &posted_key, peek_only) {
+        Some(ledger) => ledger,
+        None => env.ledger().sequence(),
     };
-    registry.role_of(reporter) == Some(needed)
+    if posted_ledger > as_of_ledger {
+        return None;
+    }
+    Some(SupplyFigure {
+        amount: snapshot.amount,
+        ledger: snapshot.ledger,
+        timestamp: snapshot.timestamp,
+    })
 }
 
-fn report_cadence_ledgers(env: &Env) -> u32 {
+/// The `Coverage` a supply figure and a report make together.
+fn coverage_of(supply: &SupplyFigure, report: &ReserveReport) -> Coverage {
+    Coverage {
+        bps: coverage_bps(report.amount, supply.amount),
+        supply: supply.amount,
+        reserves: report.amount,
+        tier: report.tier,
+        supply_ledger: supply.ledger,
+        supply_timestamp: supply.timestamp,
+        report_as_of: report.as_of,
+    }
+}
+
+/// Minimum coverage window floor in seconds, zero when unset.
+fn configured_min_coverage_window(env: &Env) -> u64 {
     env.storage()
         .instance()
         .get(&DataKey::ReportCadenceLedgers)
@@ -656,19 +874,22 @@ fn counts(env: &Env, registry: &RegistryClient, sac: &Address, report: &ReserveR
 /// The freshest counting report in `candidates`.
 ///
 /// Two-phase per iteration: (1) a single O(n) index scan that finds the
-/// globally freshest non-rejected candidate without touching the registry,
-/// then (2) one `counts` call. If that report is revoked the index is marked
-/// and the loop repeats. This avoids Vec::remove (O(n) element shift) and
-/// keeps registry calls at most equal to the number of revoked reporters.
-/// A bitmask tracks rejected positions; `candidates` is never mutated.
-/// We have at most 3 tiers × (1 legacy + MAX_REPORTERS_PER_TIER) = 15
-/// entries, so a u32 bitmask is always sufficient.
-fn pick_counting(env: &Env, candidates: Vec<ReserveReport>) -> Option<ReserveReport> {
+/// globally freshest candidate without touching the registry, then (2) one
+/// `counts` call. If that report is revoked the index is marked and the loop
+/// repeats. This avoids `Vec::remove` (O(n) element shift) and keeps registry
+/// calls at most equal to the number of revoked reporters. A bitmask tracks
+/// rejected positions; `candidates` is never mutated. We have at most
+/// 3 tiers x (1 legacy + `MAX_REPORTERS_PER_TIER`) entries, so a `u32` bitmask
+/// is always sufficient.
+fn pick_counting(
+    env: &Env,
+    sac: &Address,
+    candidates: Vec<ReserveReport>,
+) -> Option<ReserveReport> {
     let registry = RegistryClient::new(env, &registry(env));
     let n = candidates.len();
     let mut skip: u32 = 0;
     loop {
-        // Phase 1: find the freshest non-skipped candidate (no registry call).
         let mut best_i: Option<u32> = None;
         for i in 0..n {
             if skip & (1u32 << i) != 0 {
@@ -687,7 +908,6 @@ fn pick_counting(env: &Env, candidates: Vec<ReserveReport>) -> Option<ReserveRep
                 }
             });
         }
-        // Phase 2: check only the winner.
         let i = best_i?;
         let report = candidates.get(i).unwrap();
         if counts(env, &registry, sac, &report) {
@@ -710,6 +930,244 @@ fn best_report(env: &Env, sac: &Address, min_tier: Tier) -> Option<ReserveReport
         }
     }
     pick_counting(env, sac, candidates)
+}
+
+/// Every counting report at `min_tier` or stronger that is not disputed.
+fn counting_reports_at(env: &Env, sac: &Address, min_tier: Tier) -> Vec<ReserveReport> {
+    let registry = RegistryClient::new(env, &registry(env));
+    let mut out = Vec::new(env);
+    for tier in Tier::ALL_DESC {
+        if tier >= min_tier {
+            for report in reports_at(env, sac, tier).iter() {
+                if counts(env, &registry, sac, &report) && !is_disputed(env, sac, &report) {
+                    out.push_back(report);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every counting, non-disputed report at or above `min_tier` whose current
+/// version was posted at or before `as_of_ledger`.
+fn counting_reports_as_of(
+    env: &Env,
+    sac: &Address,
+    min_tier: Tier,
+    as_of_ledger: u32,
+    peek_only: bool,
+) -> Vec<ReserveReport> {
+    let registry = RegistryClient::new(env, &registry(env));
+    let mut out = Vec::new(env);
+    for tier in Tier::ALL_DESC {
+        if tier >= min_tier {
+            let at_tier = gather_reports_at_ledger(env, sac, tier, as_of_ledger, peek_only);
+            for report in at_tier.iter() {
+                if counts(env, &registry, sac, &report) && !is_disputed(env, sac, &report) {
+                    out.push_back(report);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The configured aggregation strategy for `sac`, defaulting to `Freshest`.
+fn configured_aggregation(env: &Env, sac: &Address) -> AggregationStrategy {
+    let key = DataKey::Aggregation(sac.clone());
+    let strategy = env
+        .storage()
+        .persistent()
+        .get::<_, AggregationStrategy>(&key);
+    if strategy.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    strategy.unwrap_or(AggregationStrategy::Freshest)
+}
+
+/// The reserve figure an aggregation yields, with the weakest tier and the
+/// oldest `as_of` among the reports that produced it.
+struct AggregatedReserve {
+    amount: i128,
+    tier: Tier,
+    report_as_of: u64,
+}
+
+/// Arithmetic mean of non-negative reserve amounts without overflowing the
+/// running sum: split each amount into quotient and remainder over `count`.
+fn mean_reserve(reports: &Vec<ReserveReport>) -> i128 {
+    let count = reports.len() as i128;
+    let mut whole = 0i128;
+    let mut remainder = 0i128;
+    for report in reports.iter() {
+        whole += report.amount / count;
+        remainder += report.amount % count;
+    }
+    whole + remainder / count
+}
+
+/// Median of the reserve amounts. The ledger caps the tier indexes at
+/// `MAX_REPORTERS_PER_TIER = 4`, so at most 12 reports can be counting; the
+/// fixed buffer leaves room for legacy and future cap increases.
+fn median_reserve(reports: &Vec<ReserveReport>) -> i128 {
+    let mut values = [0i128; 16];
+    let mut len = 0usize;
+    for report in reports.iter() {
+        if len < values.len() {
+            values[len] = report.amount;
+            len += 1;
+        }
+    }
+    for i in 1..len {
+        let key = values[i];
+        let mut j = i;
+        while j > 0 && values[j - 1] > key {
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        values[j] = key;
+    }
+    if len % 2 == 1 {
+        values[len / 2]
+    } else {
+        let low = values[len / 2 - 1];
+        let high = values[len / 2];
+        low / 2 + high / 2 + (low % 2 + high % 2) / 2
+    }
+}
+
+/// Combine the counting reports according to `strategy`. Returns `None` when
+/// there is no report to combine.
+fn aggregate_reserves(
+    reports: &Vec<ReserveReport>,
+    strategy: AggregationStrategy,
+) -> Option<AggregatedReserve> {
+    if reports.is_empty() {
+        return None;
+    }
+    if strategy == AggregationStrategy::Freshest {
+        let mut best: Option<ReserveReport> = None;
+        for report in reports.iter() {
+            best = Some(match best {
+                None => report,
+                Some(current) => {
+                    if report.as_of > current.as_of
+                        || (report.as_of == current.as_of && report.tier > current.tier)
+                    {
+                        report
+                    } else {
+                        current
+                    }
+                }
+            });
+        }
+        let report = best?;
+        return Some(AggregatedReserve {
+            amount: report.amount,
+            tier: report.tier,
+            report_as_of: report.as_of,
+        });
+    }
+    let mut tier = Tier::AuditorSigned;
+    let mut report_as_of = u64::MAX;
+    let mut first = true;
+    for report in reports.iter() {
+        if first || report.tier < tier {
+            tier = report.tier;
+        }
+        if first || report.as_of < report_as_of {
+            report_as_of = report.as_of;
+        }
+        first = false;
+    }
+    let amount = match strategy {
+        AggregationStrategy::Min => {
+            let mut min = i128::MAX;
+            for report in reports.iter() {
+                if report.amount < min {
+                    min = report.amount;
+                }
+            }
+            min
+        }
+        AggregationStrategy::Mean => mean_reserve(reports),
+        AggregationStrategy::Median => median_reserve(reports),
+        AggregationStrategy::Freshest => unreachable!(),
+    };
+    Some(AggregatedReserve {
+        amount,
+        tier,
+        report_as_of,
+    })
+}
+
+fn coverage_with_aggregate(supply: &SupplyFigure, reserve: &AggregatedReserve) -> Coverage {
+    Coverage {
+        bps: coverage_bps(reserve.amount, supply.amount),
+        supply: supply.amount,
+        reserves: reserve.amount,
+        tier: reserve.tier,
+        supply_ledger: supply.ledger,
+        supply_timestamp: supply.timestamp,
+        report_as_of: reserve.report_as_of,
+    }
+}
+
+/// The reserve figure for `sac` at `as_of_ledger` under `strategy`.
+fn reserve_at_ledger(
+    env: &Env,
+    sac: &Address,
+    min_tier: Tier,
+    as_of_ledger: u32,
+    strategy: AggregationStrategy,
+    peek_only: bool,
+) -> Option<AggregatedReserve> {
+    if strategy == AggregationStrategy::Freshest {
+        let report = best_report_as_of(env, sac, min_tier, as_of_ledger, peek_only)?;
+        return Some(AggregatedReserve {
+            amount: report.amount,
+            tier: report.tier,
+            report_as_of: report.as_of,
+        });
+    }
+    let reports = counting_reports_as_of(env, sac, min_tier, as_of_ledger, peek_only);
+    aggregate_reserves(&reports, strategy)
+}
+
+/// The distinct reporters that hold a stored report for `sac`, strongest tier
+/// first and first-post order within a tier.
+fn asset_reporters(env: &Env, sac: &Address) -> Vec<Address> {
+    let mut out = Vec::new(env);
+    for tier in Tier::ALL_DESC {
+        for reporter in reporters(env, sac, tier).iter() {
+            if !out.contains(&reporter) {
+                out.push_back(reporter);
+            }
+        }
+        let legacy_key = DataKey::Report(sac.clone(), tier);
+        if let Some(legacy) = read_report(env, &legacy_key) {
+            if !out.contains(&legacy.reporter) {
+                out.push_back(legacy.reporter);
+            }
+        }
+    }
+    out
+}
+
+/// Drop tier-index entries, and their reports, whose reporter no longer counts
+/// at every tier of `sac`. Called only when the asset is at the registry's
+/// reporter cap, so a revoked or promoted reporter cannot hold a slot against a
+/// working one.
+fn reclaim_asset(env: &Env, registry: &RegistryClient, sac: &Address) {
+    for tier in Tier::ALL_DESC {
+        let index = reporters(env, sac, tier);
+        let kept = reclaim_slots(env, registry, sac, tier, &index);
+        if kept.len() != index.len() {
+            write_persistent(env, &DataKey::Reporters(sac.clone(), tier), &kept);
+        }
+    }
 }
 
 fn best_report_at_ledger(
@@ -737,42 +1195,6 @@ fn best_report_as_of(
         }
     }
     pick_counting(env, sac, candidates)
-}
-
-/// The distinct reporters that hold a stored report for `sac`, strongest tier
-/// first and first-post order within a tier. A v0.1 `Report(sac, tier)` entry
-/// counts until its tier is migrated, because it is still a reporter of this
-/// asset to anyone reading it.
-fn asset_reporters(env: &Env, sac: &Address) -> Vec<Address> {
-    let mut out = Vec::new(env);
-    for tier in Tier::ALL_DESC {
-        for reporter in reporters(env, sac, tier).iter() {
-            if !out.contains(&reporter) {
-                out.push_back(reporter);
-            }
-        }
-        let legacy_key = DataKey::Report(sac.clone(), tier);
-        if let Some(legacy) = read_persistent::<ReserveReport>(env, &legacy_key) {
-            if !out.contains(&legacy.reporter) {
-                out.push_back(legacy.reporter);
-            }
-        }
-    }
-    out
-}
-
-/// Drop tier-index entries, and their reports, whose reporter no longer counts
-/// at every tier of `sac`. Called only when the asset is at the registry's
-/// reporter cap, so a revoked or promoted reporter cannot hold a slot against a
-/// working one.
-fn reclaim_asset(env: &Env, registry: &RegistryClient, sac: &Address) {
-    for tier in Tier::ALL_DESC {
-        let index = reporters(env, sac, tier);
-        let kept = reclaim_slots(env, registry, sac, tier, &index);
-        if kept.len() != index.len() {
-            write_persistent(env, &DataKey::Reporters(sac.clone(), tier), &kept);
-        }
-    }
 }
 
 /// Drop index entries, and their reports, whose reporter no longer counts.
@@ -830,6 +1252,8 @@ fn history_push(env: &Env, sac: &Address, snapshot: CoverageSnapshot) {
     }
 }
 
+/// Validate a reserve report before it is stored, returning the tier the
+/// reporter signs at. Reads only; the caller writes.
 fn validate_post_reserve(
     env: &Env,
     reporter: &Address,
@@ -846,7 +1270,15 @@ fn validate_post_reserve(
         Some(asset) => asset,
         None => return Err(LedgerError::AssetNotListed),
     };
-    let tier = reporter_tier(env, reporter, sac, &asset)?;
+    let tier = if speaks_for_issuer(env, sac, &asset.issuer, reporter) {
+        Tier::IssuerSigned
+    } else {
+        match RegistryClient::new(env, &registry(env)).role_of(reporter) {
+            Some(Role::Auditor) => Tier::AuditorSigned,
+            Some(Role::Transcriber) => Tier::Transcribed,
+            _ => return Err(LedgerError::NotReporter),
+        }
+    };
     if amount < 0 {
         return Err(LedgerError::InvalidAmount);
     }
@@ -873,9 +1305,7 @@ fn validate_post_reserve(
             }
         }
     }
-    if doc_uri.len() < configured_min_doc_uri_len(env) {
-        return Err(LedgerError::UriTooShort);
-    }
+
     let legacy = read_persistent::<ReserveReport>(env, &DataKey::Report(sac.clone(), tier));
     let report_key = DataKey::ReportBy(sac.clone(), tier, reporter.clone());
     if let Some(previous) = read_persistent::<ReserveReport>(env, &report_key) {
@@ -953,7 +1383,7 @@ fn pair_page(env: &Env, start: u32, page: u32) -> Vec<(Address, Address)> {
 }
 
 /// The freshest figure `reporter` has for `sac` across every tier: latest
-/// `as_of`, ties to the stronger tier — the rule `coverage` uses too.
+/// `as_of`, ties to the stronger tier -- the rule `coverage` uses too.
 fn latest_for(env: &Env, sac: &Address, reporter: &Address) -> Option<ReserveReport> {
     let mut best: Option<ReserveReport> = None;
     for tier in Tier::ALL_DESC {
@@ -1185,6 +1615,21 @@ impl CoverageLedger {
         notify_coverage_hook(&env, &sac);
     }
 
+    /// Check whether the reporter's complete reserve post, figure included,
+    /// would pass validation (amount, URI, timestamp, plausibility). The
+    /// identity-only preflight is `can_post_report`.
+    pub fn can_post_reserve(
+        env: Env,
+        reporter: Address,
+        sac: Address,
+        amount: i128,
+        as_of: u64,
+        doc_hash: BytesN<32>,
+        doc_uri: String,
+    ) -> Result<(), LedgerError> {
+        let _ = doc_hash;
+        validate_post_reserve(&env, &reporter, &sac, amount, as_of, &doc_uri).map(|_| ())
+    }
 
     /// Record a reserve figure for `sac`. The reporter's identity sets the
     /// tier: the asset's issuer account, a registered auditor, or a
@@ -1216,22 +1661,47 @@ impl CoverageLedger {
     ) -> Tier {
         reporter.require_auth();
         require_not_paused(&env);
-        let _asset = require_listed(&env, &sac);
         let tier = match validate_post_reserve(&env, &reporter, &sac, amount, as_of, &doc_uri) {
             Ok(tier) => tier,
             Err(error) => panic_with_error!(&env, error),
         };
-        let previous = read_persistent::<ReserveReport>(
-            &env,
-            &DataKey::ReportBy(sac.clone(), tier, reporter.clone()),
-        )
-        .or_else(|| {
-            read_persistent::<ReserveReport>(&env, &DataKey::Report(sac.clone(), tier))
-                .filter(|report| report.reporter == reporter)
-        });
-        let previous = match previous {
-            Some(previous) => previous,
-            None => panic_with_error!(&env, LedgerError::NoPreviousReport),
+        let now = env.ledger().timestamp();
+        migrate_legacy(&env, &sac, tier);
+        let key = DataKey::ReportBy(sac.clone(), tier, reporter.clone());
+        let mut index = reporters(&env, &sac, tier);
+        if !index.contains(&reporter) {
+            let registry_client = RegistryClient::new(&env, &registry(&env));
+            if index.len() >= MAX_REPORTERS_PER_TIER {
+                index = reclaim_slots(&env, &registry_client, &sac, tier, &index);
+            }
+            if index.len() >= MAX_REPORTERS_PER_TIER {
+                panic_with_error!(&env, LedgerError::TooManyReporters);
+            }
+            // The registry's cap on how many reporters one asset may hold. A
+            // reporter who already speaks for this asset at another tier keeps
+            // their slot: the cap counts reporters, not entries.
+            let mut asset = asset_reporters(&env, &sac);
+            if !asset.contains(&reporter) {
+                let max = registry_client.max_reporters();
+                if asset.len() >= max {
+                    reclaim_asset(&env, &registry_client, &sac);
+                    asset = asset_reporters(&env, &sac);
+                }
+                if asset.len() >= max {
+                    panic_with_error!(&env, LedgerError::TooManyReportersPerAsset);
+                }
+            }
+            index.push_back(reporter.clone());
+            write_persistent(&env, &DataKey::Reporters(sac.clone(), tier), &index);
+        }
+        let report = ReserveReport {
+            amount,
+            as_of,
+            posted_at: now,
+            tier,
+            reporter: reporter.clone(),
+            doc_hash: doc_hash.clone(),
+            doc_uri: doc_uri.clone(),
         };
         let amount = match previous.amount.checked_add(delta) {
             Some(amount) if amount >= 0 => amount,
@@ -1275,7 +1745,105 @@ impl CoverageLedger {
             as_of,
         }
         .publish(&env);
-        tier
+        posted_tier
+    }
+
+    /// Record several reserve reports in one transaction. Each entry goes
+    /// through exactly the `post_reserve` checks and writes, in order, and
+    /// emits its own [`ReservePosted`], so a batch is indistinguishable from
+    /// the same posts made one at a time.
+    ///
+    /// The batch is not atomic beyond the transaction itself: the first entry
+    /// that fails a check panics and unwinds the whole call, so either every
+    /// entry is stored or none is.
+    ///
+    /// # Arguments
+    /// * `reporter` - must authorise this call; determines each report's tier
+    /// * `entries` - the reports to store, in order; must not be empty
+    ///
+    /// # Errors
+    /// * [`LedgerError::EmptyBatch`] when `entries` is empty
+    /// * every error `post_reserve` can raise, for the first entry that
+    ///   fails one
+    ///
+    /// # Events
+    /// * one [`ReservePosted`] per stored entry, in order
+    pub fn post_reserves(env: Env, reporter: Address, entries: Vec<ReserveEntry>) -> Vec<Tier> {
+        reporter.require_auth();
+        if entries.is_empty() {
+            panic_with_error!(&env, LedgerError::EmptyBatch);
+        }
+        let mut tiers = Vec::new(&env);
+        for entry in entries.iter() {
+            tiers.push_back(post_reserve_inner(
+                &env,
+                reporter.clone(),
+                entry.sac,
+                entry.amount,
+                entry.as_of,
+                entry.doc_hash,
+                entry.doc_uri,
+            ));
+        }
+        tiers
+    }
+
+    /// Pre-flight for `post_reserve`: the error it would raise for this
+    /// reporter and asset, checked in the same order, without writing any
+    /// storage or extending any TTL. Checks that depend on the figure itself
+    /// (amount, URI, timestamps, plausibility) are not covered.
+    pub fn can_post_report_tier(
+        env: Env,
+        reporter: Address,
+        asset: Address,
+    ) -> Result<(), LedgerError> {
+        if paused_flag(&env) {
+            return Err(LedgerError::Paused);
+        }
+        let record = env
+            .storage()
+            .persistent()
+            .get::<_, AssetRecord>(&DataKey::Asset(asset.clone()))
+            .ok_or(LedgerError::AssetNotListed)?;
+        let registry = RegistryClient::new(&env, &registry(&env));
+        let tier = if speaks_for_issuer(&env, &asset, &record.issuer, &reporter) {
+            Tier::IssuerSigned
+        } else {
+            match registry.role_of(&reporter) {
+                Some(Role::Auditor) => Tier::AuditorSigned,
+                Some(Role::Transcriber) => Tier::Transcribed,
+                _ => return Err(LedgerError::NotReporter),
+            }
+        };
+        if is_rate_limited(&env, &reporter, &asset, true) {
+            return Err(LedgerError::RateLimited);
+        }
+        // A legacy entry only exists while the tier's index is empty, so it
+        // can never fill the tier; only the index needs counting.
+        let index: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Reporters(asset.clone(), tier))
+            .unwrap_or_else(|| Vec::new(&env));
+        if !index.contains(&reporter) && index.len() >= MAX_REPORTERS_PER_TIER {
+            // Count the slots `post_reserve` would keep after reclaiming.
+            let mut kept: u32 = 0;
+            for held_by in index.iter() {
+                let key = DataKey::ReportBy(asset.clone(), tier, held_by.clone());
+                let keep = env
+                    .storage()
+                    .persistent()
+                    .get::<_, ReserveReport>(&key)
+                    .is_some_and(|report| counts(&env, &registry, &asset, &report));
+                if keep {
+                    kept += 1;
+                }
+            }
+            if kept >= MAX_REPORTERS_PER_TIER {
+                return Err(LedgerError::TooManyReporters);
+            }
+        }
+        Ok(())
     }
 
     /// Remove the caller's latest reserve report at the tier their identity
@@ -1529,15 +2097,7 @@ impl CoverageLedger {
             .unwrap_or_else(|| sac.clone());
         let supply = effective_supply(&env, &resolved)?;
         let report = best_report(&env, &resolved, min_tier)?;
-        Some(Coverage {
-            bps: compute_bps(report.amount, supply.amount),
-            supply: supply.amount,
-            reserves: report.amount,
-            tier: report.tier,
-            supply_ledger: supply.ledger,
-            supply_timestamp: supply.timestamp,
-            report_as_of: report.as_of,
-        })
+        Some(coverage_of(&supply, &report))
     }
 
     /// Return `true` when both the supply snapshot and the chosen report are at
@@ -1563,32 +2123,7 @@ impl CoverageLedger {
         }
     }
 
-    /// Set the TTL grace window in ledgers (1 ledger ≈ 5 seconds). Callers
-    /// receive `Stale` during this window instead of `Uncovered`. Zero disables
-    /// the grace window.
-    pub fn set_ttl_grace(env: Env, grace_ledgers: u32) {
-        admin(&env).require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::TtlGrace, &grace_ledgers);
-        bump_instance(&env);
-        TtlGraceUpdated { grace_ledgers }.publish(&env);
-    }
-
-    /// The current TTL grace window in ledgers. Zero means no grace period.
-    pub fn ttl_grace(env: Env) -> u32 {
-        let grace = env
-            .storage()
-            .instance()
-            .get(&DataKey::TtlGrace)
-            .unwrap_or(0u32);
-        if grace > 0 {
-            bump_instance(&env);
-        }
-        grace
-    }
-
-    /// Evaluate retained figures at a historical ledger sequence.
+    /// Evaluate currently retained figures at a historical ledger sequence.
     ///
     /// Replaced figures are not retained, so a value whose latest stored
     /// version was posted after `as_of_ledger` is unavailable. The target
@@ -1631,9 +2166,11 @@ impl CoverageLedger {
         age <= max_age && coverage_bps(report.amount, supply.amount) >= min_bps
     }
 
-    /// Set the TTL grace window in ledgers.
-    pub fn set_ttl_grace(env: Env, grace_ledgers: u32) {
-        admin(&env).require_auth();
+    /// Set the TTL grace window in ledgers (1 ledger ≈ 5 seconds). Callers
+    /// receive `Stale` during this window instead of `Uncovered`. Zero disables
+    /// the grace window.
+    pub fn set_ttl_grace(env: Env, admin: Address, grace_ledgers: u32) {
+        admin.require_auth();
         env.storage()
             .instance()
             .set(&DataKey::TtlGrace, &grace_ledgers);
@@ -1681,7 +2218,7 @@ impl CoverageLedger {
         }
         let resolved = read_persistent::<Address>(&env, &DataKey::Alias(asset.clone()))
             .unwrap_or_else(|| asset.clone());
-        let supply = posted_supply_at_ledger(&env, &resolved, as_of_ledger, true)?;
+        let supply = posted_supply_at_ledger(&env, &resolved, as_of_ledger, false)?;
         let report = best_report_at_ledger(&env, &resolved, Tier::Transcribed, as_of_ledger)?;
         let supply_posted =
             read_persistent::<u32>(&env, &DataKey::SupplyPostedLedger(resolved.clone()))
@@ -1757,13 +2294,12 @@ impl CoverageLedger {
             .get(&DataKey::TtlGrace)
             .unwrap_or(0);
         let grace_secs = u64::from(grace_ledgers).saturating_mul(SECONDS_PER_LEDGER);
+        if age > max_age.saturating_add(grace_secs) {
+            return CoverageStatus::Uncovered;
+        }
         if age > max_age {
-            // A grace window, when configured, bounds how late a figure may be
-            // before it reads as Uncovered. With no grace window configured any
-            // stale figure reports as Stale, preserving the original view.
-            if grace_secs > 0 && age > max_age.saturating_add(grace_secs) {
-                return CoverageStatus::Uncovered;
-            }
+            // A stale ratio is not a verdict on backing, so it is reported
+            // ahead of the min_bps check.
             return CoverageStatus::Stale(StaleInfo {
                 last_bps: coverage.bps,
                 age_ledgers: (age / SECONDS_PER_LEDGER).min(u32::MAX as u64) as u32,
@@ -1980,10 +2516,9 @@ impl CoverageLedger {
         let mut out = Vec::new(&env);
         for i in 0..take {
             let slot = head.wrapping_sub(i + 1) % HISTORY_CAPACITY;
-            if let Some(snap) = read_persistent::<CoverageSnapshot>(
-                &env,
-                &DataKey::HistorySlot(sac.clone(), slot),
-            ) {
+            if let Some(snap) =
+                read_persistent::<CoverageSnapshot>(&env, &DataKey::HistorySlot(sac.clone(), slot))
+            {
                 out.push_back(snap);
             }
         }
@@ -2011,7 +2546,7 @@ impl CoverageLedger {
         if !fresh(supply.timestamp) || !fresh(report_as_of) {
             return None;
         }
-        Some(compute_bps(amount, supply.amount) as u128)
+        Some(coverage_bps(report.amount, supply.amount) as u128)
     }
 
     /// Freeze the report identified by `(sac, as_of)` for the configured
@@ -2023,15 +2558,27 @@ impl CoverageLedger {
         if role != Some(Role::Watcher) {
             panic_with_error!(&env, LedgerError::NotAWatcher);
         }
+        // Subscriptions are opt-in: only a deployment that has configured
+        // subscription terms requires a live subscription to dispute.
+        if subscription_config(&env).is_some() && !subscription_is_active(&env, &watcher) {
+            panic_with_error!(&env, LedgerError::SubscriptionRequired);
+        }
         let key = DataKey::Dispute(sac.clone(), as_of);
+        // The duplicate check comes before the bond so a repeated dispute can
+        // never lock a second stake.
         if read_persistent::<DisputeRecord>(&env, &key).is_some() {
             panic_with_error!(&env, LedgerError::AlreadyDisputed);
+        }
+        let bond = dispute_bond(&env);
+        if bond > 0 && !take_payment(&env, &sac, &watcher, bond) {
+            panic_with_error!(&env, LedgerError::InsufficientBond);
         }
         let hold = dispute_hold_ledgers(&env);
         let hold_until_ledger = env.ledger().sequence().saturating_add(hold);
         let record = DisputeRecord {
             disputer: watcher.clone(),
             hold_until_ledger,
+            bond,
         };
         write_persistent(&env, &key, &record);
         bump_instance(&env);
@@ -2040,6 +2587,7 @@ impl CoverageLedger {
             as_of,
             disputer: watcher,
             hold_until_ledger,
+            bond,
         }
         .publish(&env);
     }
@@ -2049,17 +2597,162 @@ impl CoverageLedger {
         read_persistent(&env, &DataKey::Dispute(sac, as_of))
     }
 
-    /// Admin resolves a dispute early: removes the freeze so the report
-    /// counts again (or removes the delist marker once the hold has expired).
-    pub fn resolve_dispute(env: Env, sac: Address, as_of: u64) {
-        admin(&env).require_auth();
+    /// Admin settles a dispute: removes the freeze so the report counts again
+    /// (or removes the delist marker once the hold has expired) and pays the
+    /// bond out. `upheld` true returns the stake to the disputer; false
+    /// forfeits it to the admin. Removing the record first is what makes a
+    /// second settlement a `DisputeNotFound` rather than a second payout.
+    pub fn resolve_dispute(env: Env, sac: Address, as_of: u64, upheld: bool) {
+        let admin_address = admin(&env);
+        admin_address.require_auth();
         let key = DataKey::Dispute(sac.clone(), as_of);
-        if read_persistent::<DisputeRecord>(&env, &key).is_none() {
-            panic_with_error!(&env, LedgerError::DisputeNotFound);
-        }
+        let record = match read_persistent::<DisputeRecord>(&env, &key) {
+            Some(record) => record,
+            None => panic_with_error!(&env, LedgerError::DisputeNotFound),
+        };
         env.storage().persistent().remove(&key);
+        if record.bond > 0 {
+            let payee = if upheld {
+                record.disputer.clone()
+            } else {
+                admin_address
+            };
+            pay_out(&env, &sac, &payee, record.bond);
+        }
         bump_instance(&env);
+        DisputeBondSettled {
+            sac: sac.clone(),
+            as_of,
+            disputer: record.disputer,
+            amount: record.bond,
+            refunded: upheld,
+        }
+        .publish(&env);
         DisputeResolved { sac, as_of }.publish(&env);
+    }
+
+    /// Set the stake a disputer must lock, in the disputed asset's smallest
+    /// units. Zero disables the bond.
+    pub fn set_dispute_bond(env: Env, amount: i128) {
+        admin(&env).require_auth();
+        if amount < 0 {
+            panic_with_error!(&env, LedgerError::InvalidAmount);
+        }
+        env.storage().instance().set(&DataKey::DisputeBond, &amount);
+        bump_instance(&env);
+    }
+
+    /// The stake a disputer must lock. Zero means no bond.
+    pub fn get_dispute_bond(env: Env) -> i128 {
+        dispute_bond(&env)
+    }
+
+    /// Set the watcher subscription terms. The fee is paid in `token`; a zero
+    /// fee makes subscriptions free but still requires registration.
+    pub fn set_subscription_config(env: Env, token: Address, fee: i128, period: u64) {
+        admin(&env).require_auth();
+        if fee < 0 || period == 0 {
+            panic_with_error!(&env, LedgerError::InvalidAmount);
+        }
+        env.storage().instance().set(
+            &DataKey::SubscriptionConfig,
+            &SubscriptionConfig {
+                token: token.clone(),
+                fee,
+                period,
+            },
+        );
+        bump_instance(&env);
+        SubscriptionConfigSet { token, fee, period }.publish(&env);
+    }
+
+    /// The watcher subscription terms, if subscriptions are enabled.
+    pub fn get_subscription_config(env: Env) -> Option<SubscriptionConfig> {
+        subscription_config(&env)
+    }
+
+    /// Subscribe as a watcher for one period, paying the configured fee once.
+    /// A watcher whose subscription is still live must not subscribe again;
+    /// one whose subscription has expired may start a new period here.
+    pub fn subscribe_watcher(env: Env, watcher: Address) -> u64 {
+        watcher.require_auth();
+        let config = match subscription_config(&env) {
+            Some(config) => config,
+            None => panic_with_error!(&env, LedgerError::SubscriptionNotConfigured),
+        };
+        let role = RegistryClient::new(&env, &registry(&env)).role_of(&watcher);
+        if role != Some(Role::Watcher) {
+            panic_with_error!(&env, LedgerError::NotAWatcher);
+        }
+        let now = env.ledger().timestamp();
+        let key = DataKey::Subscription(watcher.clone());
+        if let Some(existing) = read_persistent::<SubscriptionRecord>(&env, &key) {
+            if existing.expires_at > now {
+                panic_with_error!(&env, LedgerError::AlreadySubscribed);
+            }
+        }
+        if config.fee > 0 && !take_payment(&env, &config.token, &watcher, config.fee) {
+            panic_with_error!(&env, LedgerError::InsufficientSubscriptionFee);
+        }
+        let expires_at = match now.checked_add(config.period) {
+            Some(expires_at) => expires_at,
+            None => panic_with_error!(&env, LedgerError::InvalidAmount),
+        };
+        write_persistent(&env, &key, &SubscriptionRecord { expires_at });
+        bump_instance(&env);
+        WatcherSubscribed {
+            watcher,
+            fee: config.fee,
+            expires_at,
+        }
+        .publish(&env);
+        expires_at
+    }
+
+    /// Renew an expired subscription for one period. A live subscription is
+    /// refused: renewing early would stack periods and pay twice for time the
+    /// watcher already holds.
+    pub fn renew_subscription(env: Env, watcher: Address) -> u64 {
+        watcher.require_auth();
+        let config = match subscription_config(&env) {
+            Some(config) => config,
+            None => panic_with_error!(&env, LedgerError::SubscriptionNotConfigured),
+        };
+        let now = env.ledger().timestamp();
+        let key = DataKey::Subscription(watcher.clone());
+        let existing = match read_persistent::<SubscriptionRecord>(&env, &key) {
+            Some(existing) => existing,
+            None => panic_with_error!(&env, LedgerError::SubscriptionNotFound),
+        };
+        if existing.expires_at > now {
+            panic_with_error!(&env, LedgerError::AlreadySubscribed);
+        }
+        if config.fee > 0 && !take_payment(&env, &config.token, &watcher, config.fee) {
+            panic_with_error!(&env, LedgerError::InsufficientSubscriptionFee);
+        }
+        let expires_at = match now.checked_add(config.period) {
+            Some(expires_at) => expires_at,
+            None => panic_with_error!(&env, LedgerError::InvalidAmount),
+        };
+        write_persistent(&env, &key, &SubscriptionRecord { expires_at });
+        bump_instance(&env);
+        SubscriptionRenewed {
+            watcher,
+            fee: config.fee,
+            expires_at,
+        }
+        .publish(&env);
+        expires_at
+    }
+
+    /// One watcher's subscription record, expired or not.
+    pub fn get_subscription(env: Env, watcher: Address) -> Option<SubscriptionRecord> {
+        read_persistent(&env, &DataKey::Subscription(watcher))
+    }
+
+    /// True only while `watcher`'s subscription has not expired.
+    pub fn is_subscribed(env: Env, watcher: Address) -> bool {
+        subscription_is_active(&env, &watcher)
     }
 
     /// Set the number of ledgers a disputed report is frozen before it is

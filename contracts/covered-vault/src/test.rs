@@ -287,7 +287,7 @@ fn deposit_emits_coverage_dropped_when_post_deposit_coverage_is_false() {
             10_000u32,
             DAY,
             Tier::IssuerSigned,
-            Address::generate(&env),
+            vault_admin,
             50 * UNIT,
         ),
     );
@@ -554,6 +554,19 @@ fn deposit_propagates_a_paused_ledger() {
 }
 
 // ---- reserve currency denomination (#264) ---------------------------------
+
+#[test]
+fn propose_and_accept_vault_admin_transfers_the_role() {
+    let f = setup();
+    let new_admin = Address::generate(&f.env);
+
+    f.vault.propose_vault_admin(&new_admin);
+    assert_eq!(f.vault.pending_vault_admin(), Some(new_admin.clone()));
+
+    f.vault.accept_vault_admin();
+    assert_eq!(f.vault.admin(), new_admin);
+    assert_eq!(f.vault.pending_vault_admin(), None);
+}
 
 #[test]
 fn propose_and_accept_vault_admin_transfers_the_role() {
@@ -866,3 +879,29 @@ fn expired_lock_still_has_to_be_cleared_before_reuse() {
     );
 }
 
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn a_negative_large_withdrawal_threshold_is_rejected() {
+    // The constructor cannot be reached through a `try_*` client, so the panic
+    // message below carries the code this assertion pins.
+    assert_eq!(VaultError::InvalidThreshold as u32, 4);
+    let env = Env::default();
+    env.mock_all_auths();
+    let sac = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let ledger = env.register(FlakyLedger, ());
+    env.register(
+        CoveredVault,
+        (
+            Address::generate(&env),
+            ledger,
+            sac,
+            10_000u32,
+            DAY,
+            Tier::IssuerSigned,
+            Address::generate(&env),
+            -1i128,
+        ),
+    );
+}

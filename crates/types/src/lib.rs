@@ -314,6 +314,7 @@ pub enum CoverageStatus {
     Paused,
 }
 
+/// A proposed contract upgrade and the first ledger at which it may execute.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingUpgrade {
@@ -372,6 +373,9 @@ pub trait RegistryInterface {
     fn role_of(env: Env, reporter: Address) -> Option<Role>;
     fn has_minimum_stake(env: Env, reporter: Address) -> bool;
     fn max_reporters(env: Env) -> u32;
+
+    /// Record the outcome of a ledger write so the registry can score the
+    /// reporter. Called after the ledger has already accepted or rejected it.
     fn record_report_outcome(env: Env, ledger: Address, reporter: Address, accepted: bool);
 }
 
@@ -380,6 +384,15 @@ pub trait SupplyTokenInterface {
     fn total_supply(env: Env) -> i128;
 }
 
+/// The SEP-41 transfer surface coverage-ledger uses to move a dispute bond or
+/// a watcher subscription fee. Bonds are denominated in the disputed asset's
+/// own token; subscription fees in the admin-configured subscription token.
+#[contractclient(name = "SacTransferClient")]
+pub trait SacTransferInterface {
+    fn transfer(env: Env, from: Address, to: Address, amount: i128);
+}
+
+/// The subset of coverage-ledger that consumers call.
 #[contractclient(name = "CoverageLedgerClient")]
 pub trait CoverageLedgerInterface {
     fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage>;
@@ -391,6 +404,15 @@ pub trait CoverageLedgerInterface {
         max_age: u64,
         min_tier: Tier,
     ) -> CoverageStatus;
+    fn get_coverage_history(env: Env, sac: Address, limit: u32) -> Vec<CoverageSnapshot>;
+    fn is_covered_at(
+        env: Env,
+        sac: Address,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
+        as_of_ledger: u32,
+    ) -> bool;
 }
 
 #[cfg(test)]
