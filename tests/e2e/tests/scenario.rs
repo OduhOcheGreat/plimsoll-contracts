@@ -106,8 +106,6 @@ fn deposit_gated_on_fresh_coverage_and_withdraw_never_blocked() {
             MIN_BPS,
             MAX_AGE,
             vault::Tier::IssuerSigned,
-            Address::generate(&env),
-            50 * UNIT,
         ),
     );
     let vault = vault::Client::new(&env, &vault_id);

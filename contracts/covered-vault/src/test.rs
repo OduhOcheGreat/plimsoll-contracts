@@ -1,14 +1,13 @@
 extern crate std;
 
 use super::*;
-use coverage_ledger::{CoverageLedger, CoverageLedgerClient as LedgerClient, LedgerError};
+use coverage_ledger::{CoverageLedger, CoverageLedgerClient as LedgerClient};
 use plimsoll_types::Role;
 use reporter_registry::{ReporterRegistry, ReporterRegistryClient};
 use soroban_sdk::{
-    testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    xdr::{ContractEvent, ContractEventBody},
-    Address, BytesN, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
+    Address, BytesN, Env, String, Vec,
 };
 
 const T0: u64 = 1_700_000_000;
@@ -25,7 +24,6 @@ struct Fixture {
     poster: Address,
     auditor: Address,
     user: Address,
-    approver: Address,
 }
 
 fn setup() -> Fixture {
@@ -57,18 +55,9 @@ fn setup() -> Fixture {
     let auditor = Address::generate(&env);
     registry.set_reporter(&auditor, &Role::Auditor, &String::from_str(&env, "auditor"));
 
-    let approver = Address::generate(&env);
     let vault_id = env.register(
         CoveredVault,
-        (
-            ledger_id,
-            sac.clone(),
-            10_000u32,
-            DAY,
-            Tier::IssuerSigned,
-            approver.clone(),
-            50 * UNIT,
-        ),
+        (ledger_id, sac.clone(), 10_000u32, DAY, Tier::IssuerSigned),
     );
     let vault = CoveredVaultClient::new(&env, &vault_id);
 
@@ -86,7 +75,6 @@ fn setup() -> Fixture {
         poster,
         auditor,
         user,
-        approver,
     }
 }
 
@@ -107,20 +95,6 @@ fn report(f: &Fixture, supply: i128, reserves: i128) {
         &BytesN::from_array(&f.env, &[2; 32]),
         &String::from_str(&f.env, "https://issuer.example/reserves.pdf"),
     );
-}
-
-fn authorize_recipient_withdrawal(f: &Fixture, amount: i128) {
-    let invoke = MockAuthInvoke {
-        contract: &f.vault.address,
-        fn_name: "withdraw",
-        args: (f.user.clone(), amount).into_val(&f.env),
-        sub_invokes: &[],
-    };
-    let auth = MockAuth {
-        address: &f.user,
-        invoke: &invoke,
-    };
-    f.env.mock_auths(&[auth]);
 }
 
 #[test]
@@ -172,37 +146,6 @@ fn withdraw_works_even_when_not_covered() {
 }
 
 #[test]
-fn withdrawal_at_threshold_does_not_require_approver() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    authorize_recipient_withdrawal(&f, 50 * UNIT);
-    let balance = f.vault.withdraw(&f.user, &(50 * UNIT));
-    assert_eq!(balance, 50 * UNIT);
-}
-
-#[test]
-fn withdrawal_above_threshold_requires_approver() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    authorize_recipient_withdrawal(&f, 51 * UNIT);
-    let result = f.vault.try_withdraw(&f.user, &(51 * UNIT));
-    assert!(result.is_err());
-    assert_eq!(f.vault.balance(&f.user), 100 * UNIT);
-}
-
-#[test]
-fn withdrawal_above_threshold_succeeds_with_approver() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    f.env.mock_all_auths();
-    let balance = f.vault.withdraw(&f.user, &(51 * UNIT));
-    assert_eq!(balance, 49 * UNIT);
-}
-
-#[test]
 fn withdraw_more_than_balance_fails() {
     let f = setup();
     report(&f, 1_000 * UNIT, 1_000 * UNIT);
@@ -232,119 +175,6 @@ fn config_round_trips() {
     assert_eq!(cfg.min_bps, 10_000);
     assert_eq!(cfg.max_age, DAY);
     assert_eq!(cfg.min_tier, Tier::IssuerSigned);
-    assert_eq!(cfg.approver, f.approver);
-    assert_eq!(cfg.large_withdrawal_threshold, 50 * UNIT);
-}
-
-// ---- coverage_dropped -----------------------------------------------------
-
-/// The topics and the data of one event, as an off-chain reader decodes them.
-fn decode_event(env: &Env, event: &ContractEvent) -> (Vec<Val>, Val) {
-    let ContractEventBody::V0(body) = &event.body;
-    let mut topics = Vec::new(env);
-    for topic in body.topics.iter() {
-        topics.push_back(Val::try_from_val(env, topic).unwrap());
-    }
-    (topics, Val::try_from_val(env, &body.data).unwrap())
-}
-
-/// A ledger stand-in whose `is_covered` answer changes from one call to the
-/// next. The real ledger answers from the stored supply snapshot and reports,
-/// and a deposit writes neither, so this is the only way to make the
-/// post-deposit read disagree with the gate: the case the event is for.
-#[contract]
-pub struct FlakyLedger;
-
-#[contractimpl]
-impl FlakyLedger {
-    pub fn is_covered(
-        env: Env,
-        _sac: Address,
-        _min_bps: u32,
-        _max_age: u64,
-        _min_tier: Tier,
-    ) -> bool {
-        let key = Symbol::new(&env, "calls");
-        let calls: u32 = env.storage().instance().get(&key).unwrap_or(0);
-        env.storage().instance().set(&key, &(calls + 1));
-        calls == 0
-    }
-}
-
-#[test]
-fn deposit_emits_coverage_dropped_when_post_deposit_coverage_is_false() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let sac = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
-    let ledger = env.register(FlakyLedger, ());
-    let vault_id = env.register(
-        CoveredVault,
-        (
-            ledger,
-            sac.clone(),
-            10_000u32,
-            DAY,
-            Tier::IssuerSigned,
-            vault_admin,
-            50 * UNIT,
-        ),
-    );
-    let vault = CoveredVaultClient::new(&env, &vault_id);
-    let user = Address::generate(&env);
-    StellarAssetClient::new(&env, &sac).mint(&user, &(100 * UNIT));
-
-    // The deposit commits: the gate said yes and the balance is recorded.
-    assert_eq!(vault.deposit(&user, &(40 * UNIT)), 40 * UNIT);
-
-    // `all()` reports the events of the last invocation, so read them before
-    // any other contract call.
-    let events = env.events().all().filter_by_contract(&vault_id);
-    let events = events.events();
-    // deposited, reserve_snapshot_recorded, coverage_dropped
-    assert_eq!(events.len(), 3);
-    let (topics, data) = decode_event(&env, events.last().unwrap());
-    let expected: Vec<Val> = (Symbol::new(&env, "coverage_dropped"), sac.clone()).into_val(&env);
-    assert_eq!(topics, expected);
-    let data = Map::<Symbol, Val>::try_from_val(&env, &data).unwrap();
-    assert!(data.is_empty());
-
-    assert_eq!(vault.balance(&user), 40 * UNIT);
-    assert_eq!(TokenClient::new(&env, &sac).balance(&vault_id), 40 * UNIT);
-}
-
-#[test]
-fn a_covered_deposit_publishes_deposited_and_a_snapshot() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-
-    let events = f.env.events().all().filter_by_contract(&f.vault.address);
-    let events = events.events();
-    assert_eq!(events.len(), 2);
-    let (topics, _) = decode_event(&f.env, events.first().unwrap());
-    let expected: Vec<Val> = (Symbol::new(&f.env, "deposited"), f.user.clone()).into_val(&f.env);
-    assert_eq!(topics, expected);
-    let (topics, _) = decode_event(&f.env, events.last().unwrap());
-    let expected: Vec<Val> = (
-        Symbol::new(&f.env, "reserve_snapshot_recorded"),
-        f.sac.clone(),
-    )
-        .into_val(&f.env);
-    assert_eq!(topics, expected);
-}
-
-#[test]
-fn a_refused_deposit_publishes_no_event() {
-    let f = setup();
-    // Not covered. The error rolls the transaction back, events included, so a
-    // keeper cannot learn about a drop from the refusal itself.
-    assert_eq!(
-        f.vault.try_deposit(&f.user, &UNIT),
-        Err(Ok(VaultError::NotCovered.into()))
-    );
-    assert_eq!(f.env.events().all().events().len(), 0);
 }
 
 // ---- can_deposit ----------------------------------------------------------
@@ -438,470 +268,119 @@ fn can_deposit_uses_the_stored_min_tier() {
     );
 }
 
-// ---- version --------------------------------------------------------------
+// ---- migration (#304) ------------------------------------------------------
 
-#[test]
-fn version_is_the_constant() {
-    let f = setup();
-    assert_eq!(f.vault.version(), VERSION);
-    assert_eq!(f.vault.version(), 1);
-}
-
-// ---- simulate_coverage ----------------------------------------------------
-
-#[test]
-fn simulate_coverage_adds_proposed_reserve_without_state_writes() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 900 * UNIT);
-
-    // Current coverage is 9_000 bps (90%). Adding 150 units -> 10_500 bps (105%).
-    assert_eq!(f.vault.simulate_coverage(&(150 * UNIT)), 10_500);
-    // Pure computation: on-chain reserves and vault state are unchanged.
-    let cov = f.ledger.coverage(&f.sac, &Tier::IssuerSigned).unwrap();
-    assert_eq!(cov.reserves, 900 * UNIT);
-    assert_eq!(cov.bps, 9_000);
-    assert!(!f.vault.can_deposit());
-}
-
-#[test]
-fn simulate_coverage_with_zero_proposed_matches_current_bps() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_020 * UNIT);
-    assert_eq!(f.vault.simulate_coverage(&0), 10_200);
-}
-
-#[test]
-fn simulate_coverage_without_reserve_report_uses_on_chain_supply() {
-    let f = setup();
-    let seq = f.env.ledger().sequence();
-    f.ledger.post_supply(
-        &f.poster,
-        &f.sac,
-        &(1_000 * UNIT),
-        &seq,
-        &BytesN::from_array(&f.env, &[1; 32]),
+fn fresh_vault(f: &Fixture, min_bps: u32) -> CoveredVaultClient<'static> {
+    let id = f.env.register(
+        CoveredVault,
+        (
+            f.ledger.address.clone(),
+            f.sac.clone(),
+            min_bps,
+            DAY,
+            Tier::IssuerSigned,
+        ),
     );
-    assert_eq!(f.vault.simulate_coverage(&(500 * UNIT)), 5_000);
+    CoveredVaultClient::new(&f.env, &id)
 }
 
-#[test]
-fn simulate_coverage_without_supply_returns_max() {
-    let f = setup();
-    assert_eq!(f.vault.simulate_coverage(&(500 * UNIT)), u32::MAX as u128);
-}
-
-// ---- admin / update_thresholds -------------------------------------------
-
-#[test]
-fn admin_round_trips() {
-    let f = setup();
-    assert_eq!(f.vault.admin(), f.admin);
-}
-
-#[test]
-fn update_thresholds_changes_config() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    // Raise min_bps above 100% → vault closes.
-    f.vault
-        .update_thresholds(&10_001u32, &DAY, &Tier::IssuerSigned);
-    assert!(!f.vault.can_deposit());
-    // Restore to 100% → vault opens again.
-    f.vault
-        .update_thresholds(&10_000u32, &DAY, &Tier::IssuerSigned);
-    assert!(f.vault.can_deposit());
+fn migration_from(f: &Fixture, balances: Vec<VaultBalance>) -> VaultMigration {
     let cfg = f.vault.config();
-    assert_eq!(cfg.min_bps, 10_000);
-    assert_eq!(cfg.max_age, DAY);
-    assert_eq!(cfg.min_tier, Tier::IssuerSigned);
+    VaultMigration {
+        from: f.vault.address.clone(),
+        ledger: cfg.ledger,
+        asset: cfg.asset,
+        min_bps: cfg.min_bps,
+        max_age: cfg.max_age,
+        min_tier: cfg.min_tier,
+        balances,
+    }
 }
 
 #[test]
-fn update_thresholds_emits_event() {
-    let f = setup();
-    f.vault
-        .update_thresholds(&9_000u32, &(2 * DAY), &Tier::Transcribed);
-    let cfg = f.vault.config();
-    assert_eq!(cfg.min_bps, 9_000);
-    assert_eq!(cfg.max_age, 2 * DAY);
-    assert_eq!(cfg.min_tier, Tier::Transcribed);
-}
-
-#[test]
-fn update_thresholds_tightens_deposit_gate() {
+fn migration_moves_balances_and_tokens_to_new_vault() {
     let f = setup();
     report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    // Currently open (IssuerSigned satisfied).
-    assert!(f.vault.can_deposit());
-    // Require AuditorSigned -- no such report exists.
-    f.vault
-        .update_thresholds(&10_000u32, &DAY, &Tier::AuditorSigned);
-    assert!(!f.vault.can_deposit());
-}
+    f.vault.deposit(&f.user, &(100 * UNIT));
+    let new_vault = fresh_vault(&f, 10_000);
+    let holders = Vec::from_array(&f.env, [f.user.clone()]);
 
-#[test]
-fn deposit_propagates_a_paused_ledger() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.ledger.pause();
+    f.vault.migrate(&new_vault.address, &holders);
 
-    // A pause is not an under-backed asset: the ledger's Paused error reaches
-    // the depositor unchanged.
+    assert_eq!(f.vault.balance(&f.user), 0);
+    assert_eq!(new_vault.balance(&f.user), 100 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 0);
+    assert_eq!(f.token.balance(&new_vault.address), 100 * UNIT);
+    // The destination vault opens normally and keeps the migrated balance.
+    assert_eq!(new_vault.deposit(&f.user, &UNIT), 101 * UNIT);
+    // The old vault is closed to deposits and withdrawals.
     assert_eq!(
         f.vault.try_deposit(&f.user, &UNIT),
-        Err(Ok(LedgerError::Paused.into()))
+        Err(Ok(VaultError::Migrated.into()))
+    );
+    assert_eq!(
+        f.vault.try_withdraw(&f.user, &UNIT),
+        Err(Ok(VaultError::Migrated.into()))
+    );
+    assert_eq!(
+        f.vault.try_migrate(&new_vault.address, &holders),
+        Err(Ok(VaultError::Migrated.into()))
     );
 }
 
-// ---- reserve currency denomination (#264) ---------------------------------
-
 #[test]
-fn propose_and_accept_vault_admin_transfers_the_role() {
-    let f = setup();
-    let new_admin = Address::generate(&f.env);
-
-    f.vault.propose_vault_admin(&new_admin);
-    assert_eq!(f.vault.pending_vault_admin(), Some(new_admin.clone()));
-
-    f.vault.accept_vault_admin();
-    assert_eq!(f.vault.admin(), new_admin);
-    assert_eq!(f.vault.pending_vault_admin(), None);
-}
-
-#[test]
-fn propose_and_accept_vault_admin_transfers_the_role() {
-    let f = setup();
-    let new_admin = Address::generate(&f.env);
-
-    f.vault.propose_vault_admin(&new_admin);
-    assert_eq!(f.vault.pending_vault_admin(), Some(new_admin.clone()));
-
-    f.vault.accept_vault_admin();
-    assert_eq!(f.vault.admin(), new_admin);
-    assert_eq!(f.vault.pending_vault_admin(), None);
-}
-
-#[test]
-fn accept_admin_fails_when_proposed_admin_has_no_account() {
-    let f = setup();
-    // A freshly generated address has no account and cannot authorise.
-    let proposed = Address::generate(&f.env);
-    f.vault.propose_admin(&proposed);
-    assert_eq!(f.vault.pending_admin(), Some(proposed.clone()));
-
-    f.env.mock_auths(&[]);
-    let res = f.vault.try_accept_admin();
-    assert!(res.is_err());
-    assert_eq!(f.vault.admin(), f.admin);
-    assert_eq!(f.vault.pending_admin(), Some(proposed));
-}
-
-#[test]
-#[should_panic]
-fn constructor_rejects_a_negative_large_withdrawal_threshold() {
-    // The constructor raises this error before any state write when the
-    // large-withdrawal threshold is negative.
-    let _expected = VaultError::InvalidThreshold;
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let ledger = Address::generate(&env);
-    let asset = Address::generate(&env);
-    let approver = Address::generate(&env);
-    env.register(
-        CoveredVault,
-        (
-            admin,
-            ledger,
-            asset,
-            10_000u32,
-            DAY,
-            Tier::IssuerSigned,
-            approver,
-            -1i128,
-        ),
-    );
-}
-#[test]
-fn health_discounts_issuer_and_caps_surplus() {
-    let f = setup();
-    assert_eq!(f.vault.health_score(), None);
-    report(&f, 100 * UNIT, 125 * UNIT);
-    assert_eq!(f.vault.health_score(), Some(8_000));
-    f.env
-        .ledger()
-        .with_mut(|ledger| ledger.timestamp += DAY + 1);
-    assert_eq!(f.vault.health_score(), None);
-}
-
-// ---- reserve denomination whitelist (#307) -------------------------------
-
-#[test]
-fn whitelist_is_off_by_default_and_deposits_work() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    assert!(!f.vault.reserve_whitelist_enabled());
-    assert!(!f.vault.is_approved_reserve(&f.sac));
-    assert!(f.vault.can_deposit());
-    assert_eq!(f.vault.deposit(&f.user, &(10 * UNIT)), 10 * UNIT);
-}
-
-#[test]
-fn enabling_whitelist_without_approval_blocks_deposits_not_withdrawals() {
+fn migration_with_a_missing_holder_fails() {
     let f = setup();
     report(&f, 1_000 * UNIT, 1_000 * UNIT);
     f.vault.deposit(&f.user, &(100 * UNIT));
-    f.vault.set_reserve_whitelist_enabled(&true);
-    assert!(f.vault.reserve_whitelist_enabled());
-    assert!(!f.vault.can_deposit());
-    let res = f.vault.try_deposit(&f.user, &UNIT);
-    assert_eq!(res, Err(Ok(VaultError::ReserveAssetNotApproved.into())));
-    // Existing balance still exits.
-    assert_eq!(f.vault.withdraw(&f.user, &(40 * UNIT)), 60 * UNIT);
-}
-
-#[test]
-fn approved_asset_deposits_and_removal_blocks_again() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    assert!(f.vault.set_approved_reserve(&f.sac, &true));
-    // Duplicate approval is an idempotent no-op.
-    assert!(!f.vault.set_approved_reserve(&f.sac, &true));
-    f.vault.set_reserve_whitelist_enabled(&true);
-    assert!(f.vault.is_approved_reserve(&f.sac));
-    assert!(f.vault.can_deposit());
-    assert_eq!(f.vault.deposit(&f.user, &(10 * UNIT)), 10 * UNIT);
-    assert!(f.vault.set_approved_reserve(&f.sac, &false));
-    assert!(!f.vault.set_approved_reserve(&f.sac, &false));
-    let res = f.vault.try_deposit(&f.user, &UNIT);
-    assert_eq!(res, Err(Ok(VaultError::ReserveAssetNotApproved.into())));
-    assert_eq!(f.vault.withdraw(&f.user, &(10 * UNIT)), 0);
-}
-
-#[test]
-fn whitelist_management_requires_admin_auth() {
-    let f = setup();
-    f.env.mock_auths(&[]);
-    assert!(f.vault.try_set_approved_reserve(&f.sac, &true).is_err());
-    assert!(f.vault.try_set_approved_reserve(&f.sac, &false).is_err());
-    assert!(f.vault.try_set_reserve_whitelist_enabled(&true).is_err());
-    assert!(f.vault.try_record_reserve_snapshot().is_err());
-    assert!(!f.vault.reserve_whitelist_enabled());
-}
-
-// ---- reserve snapshots for auditors (#280) -------------------------------
-
-#[test]
-fn snapshot_at_or_before_ledger() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    assert_eq!(f.vault.latest_reserve_snapshot(), None);
-    assert_eq!(f.vault.reserve_snapshot_at(&1_000), None);
-
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    let first = f.vault.latest_reserve_snapshot().unwrap();
-    assert_eq!(first.asset, f.sac);
-    assert_eq!(first.total_reserves, 100 * UNIT);
-    assert_eq!(first.ledger, 1_000);
-    assert_eq!(first.timestamp, T0);
-    assert_eq!(f.vault.reserve_snapshot_at(&999), None);
-    assert_eq!(f.vault.reserve_snapshot_at(&1_000), Some(first.clone()));
-    assert_eq!(f.vault.reserve_snapshot_at(&1_005), Some(first));
-
-    f.env.ledger().set_sequence_number(1_010);
-    f.vault.withdraw(&f.user, &(30 * UNIT));
-    let second = f.vault.latest_reserve_snapshot().unwrap();
-    assert_eq!(second.total_reserves, 70 * UNIT);
-    assert_eq!(second.ledger, 1_010);
-    // A past-ledger query still answers with the earlier snapshot.
-    assert_eq!(
-        body.topics[0],
-        Symbol::new(&f.env, "reserve_denomination_set").into_val(&f.env)
-    );
-}
-
-#[test]
-fn non_approver_cannot_set_reserve_denomination() {
-    let f = setup();
-    assert_eq!(
-        f.vault.try_set_coverage_floor(&0u32),
-        Err(Ok(VaultError::InvalidCoverageFloor.into()))
-    );
-    assert_eq!(f.vault.coverage_floor_bps(), 10_000);
-}
-
-#[test]
-fn sync_at_risk_marks_and_recovers_the_asset() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    assert!(!f.vault.is_at_risk());
-
-    // A floor above current coverage marks the asset at-risk.
-    f.vault.set_coverage_floor(&10_500u32);
-    assert!(f.vault.sync_at_risk());
-    let events = f.env.events().all().filter_by_contract(&f.vault.address);
-    let (topics, data) = decode_event(&f.env, events.events().last().unwrap());
-    assert!(f.vault.is_at_risk());
-    let expected_topics: Vec<Val> =
-        (Symbol::new(&f.env, "asset_at_risk"), f.sac.clone()).into_val(&f.env);
-    assert_eq!(topics, expected_topics);
-    let data = Map::<Symbol, Val>::try_from_val(&f.env, &data).unwrap();
-    assert_eq!(
-        u32::try_from_val(&f.env, &data.get(Symbol::new(&f.env, "bps")).unwrap()).unwrap(),
-        10_000
-    );
-
-    // Staying below the floor is idempotent: state and marker stay at-risk.
-    assert!(f.vault.sync_at_risk());
-    assert!(f.vault.is_at_risk());
-
-    // Lowering the floor below coverage clears the marker.
-    f.vault.set_coverage_floor(&9_000u32);
-    assert!(!f.vault.sync_at_risk());
-    let events = f.env.events().all().filter_by_contract(&f.vault.address);
-    let (topics, _) = decode_event(&f.env, events.events().last().unwrap());
-    assert!(!f.vault.is_at_risk());
-    let expected_topics: Vec<Val> =
-        (Symbol::new(&f.env, "asset_recovered"), f.sac.clone()).into_val(&f.env);
-    assert_eq!(topics, expected_topics);
-}
-
-#[test]
-fn asset_without_figures_is_marked_at_risk() {
-    let f = setup();
-    assert!(f.vault.sync_at_risk());
-    assert!(f.vault.is_at_risk());
-}
-
-// ---- vault stake lock (#245) -----------------------------------------------
-
-#[test]
-fn stake_lock_blocks_withdrawal_until_it_expires() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    f.vault.lock_stake(&f.user, &DAY);
-    assert!(f.vault.is_stake_locked(&f.user));
-    assert_eq!(f.vault.stake_lock_until(&f.user), Some(T0 + DAY));
-    // One second before expiry the account is still locked.
-    f.env.ledger().set_timestamp(T0 + DAY - 1);
-    let res = f.vault.try_withdraw(&f.user, &UNIT);
-    assert_eq!(res, Err(Ok(VaultError::StakeLocked.into())));
+    let new_vault = fresh_vault(&f, 10_000);
+    let res = f.vault.try_migrate(&new_vault.address, &Vec::new(&f.env));
+    assert_eq!(res, Err(Ok(VaultError::InvalidMigration.into())));
+    // State is untouched.
     assert_eq!(f.vault.balance(&f.user), 100 * UNIT);
-    // At expiry the lock no longer blocks.
-    f.env.ledger().set_timestamp(T0 + DAY);
-    assert!(!f.vault.is_stake_locked(&f.user));
-    let bal = f.vault.withdraw(&f.user, &(40 * UNIT));
-    assert_eq!(bal, 60 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 100 * UNIT);
 }
 
 #[test]
-fn lock_stake_requires_the_ledger_admin() {
+fn migration_to_a_non_contract_fails() {
     let f = setup();
     report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(10 * UNIT));
-    let admin = f.ledger.admin();
-    f.vault.lock_stake(&f.user, &DAY);
-    assert_eq!(f.env.auths()[0].0, admin);
-}
-
-#[test]
-fn lock_stake_rejects_zero_duration() {
-    let f = setup();
-    let res = f.vault.try_lock_stake(&f.user, &0);
-    assert_eq!(res, Err(Ok(VaultError::InvalidLockDuration.into())));
-    assert_eq!(f.vault.stake_lock_until(&f.user), None);
-}
-
-#[test]
-fn unlock_stake_lifts_the_lock_early() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(50 * UNIT));
-    f.vault.lock_stake(&f.user, &DAY);
+    f.vault.deposit(&f.user, &UNIT);
+    let holders = Vec::from_array(&f.env, [f.user.clone()]);
+    let target = Address::generate(&f.env);
     assert_eq!(
-        f.vault.try_withdraw(&f.user, &UNIT),
-        Err(Ok(VaultError::StakeLocked.into()))
+        f.vault.try_migrate(&target, &holders),
+        Err(Ok(VaultError::InvalidMigration.into()))
     );
-    f.vault.unlock_stake(&f.user);
-    assert_eq!(f.vault.stake_lock_until(&f.user), None);
-    assert!(!f.vault.is_stake_locked(&f.user));
-    let bal = f.vault.withdraw(&f.user, &UNIT);
-    assert_eq!(bal, 49 * UNIT);
-}
-
-#[test]
-fn unlock_stake_fails_when_not_locked() {
-    let f = setup();
-    let res = f.vault.try_unlock_stake(&f.user);
-    assert_eq!(res, Err(Ok(VaultError::NotLocked.into())));
-}
-
-#[test]
-fn lock_stake_overwrites_an_earlier_lock() {
-    let f = setup();
-    f.vault.lock_stake(&f.user, &DAY);
-    assert_eq!(f.vault.stake_lock_until(&f.user), Some(T0 + DAY));
-    f.vault.lock_stake(&f.user, &(2 * DAY));
-    assert_eq!(f.vault.stake_lock_until(&f.user), Some(T0 + 2 * DAY));
-    f.env.ledger().set_timestamp(T0 + DAY);
-    assert!(f.vault.is_stake_locked(&f.user));
-}
-
-#[test]
-fn deposits_still_work_while_locked() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.lock_stake(&f.user, &DAY);
-    let bal = f.vault.deposit(&f.user, &(10 * UNIT));
-    assert_eq!(bal, 10 * UNIT);
     assert_eq!(
-        f.vault.try_withdraw(&f.user, &UNIT),
-        Err(Ok(VaultError::StakeLocked.into()))
-    );
-}
-
-// ---- emergency withdrawal override (#248) ---------------------------------
-
-#[test]
-fn expired_lock_still_has_to_be_cleared_before_reuse() {
-    let f = setup();
-    f.vault.lock_stake(&f.user, &DAY);
-    f.env.ledger().set_timestamp(T0 + DAY + 1);
-    assert!(!f.vault.is_stake_locked(&f.user));
-    // The entry remains until unlocked or overwritten, and clearing it works.
-    assert_eq!(f.vault.stake_lock_until(&f.user), Some(T0 + DAY));
-    f.vault.unlock_stake(&f.user);
-    assert_eq!(f.vault.stake_lock_until(&f.user), None);
-    assert_eq!(
-        f.vault.try_unlock_stake(&f.user),
-        Err(Ok(VaultError::NotLocked.into()))
+        f.vault.try_migrate(&f.vault.address, &holders),
+        Err(Ok(VaultError::InvalidMigration.into()))
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
-fn a_negative_large_withdrawal_threshold_is_rejected() {
-    // The constructor cannot be reached through a `try_*` client, so the panic
-    // message below carries the code this assertion pins.
-    assert_eq!(VaultError::InvalidThreshold as u32, 4);
-    let env = Env::default();
-    env.mock_all_auths();
-    let sac = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
-    let ledger = env.register(FlakyLedger, ());
-    env.register(
-        CoveredVault,
-        (
-            Address::generate(&env),
-            ledger,
-            sac,
-            10_000u32,
-            DAY,
-            Tier::IssuerSigned,
-            Address::generate(&env),
-            -1i128,
-        ),
+fn destination_vault_rejects_a_mismatched_config() {
+    let f = setup();
+    let wrong = fresh_vault(&f, 9_000);
+    let migration = migration_from(&f, Vec::new(&f.env));
+    assert_eq!(
+        wrong.try_import_migration(&f.vault.address, &migration),
+        Err(Ok(VaultError::InvalidMigration.into()))
+    );
+}
+
+#[test]
+fn destination_vault_imports_only_once() {
+    let f = setup();
+    report(&f, 1_000 * UNIT, 1_000 * UNIT);
+    f.vault.deposit(&f.user, &UNIT);
+    let new_vault = fresh_vault(&f, 10_000);
+    let holders = Vec::from_array(&f.env, [f.user.clone()]);
+    f.vault.migrate(&new_vault.address, &holders);
+
+    let again = migration_from(&f, Vec::new(&f.env));
+    assert_eq!(
+        new_vault.try_import_migration(&f.vault.address, &again),
+        Err(Ok(VaultError::Migrated.into()))
     );
 }

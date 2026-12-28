@@ -2,10 +2,7 @@
 //! cross-contract calls between them.
 #![no_std]
 
-use soroban_sdk::{contractclient, contracttype, Address, Bytes, BytesN, Env, String, Symbol};
-
-mod ledger_client;
-pub use ledger_client::is_covered;
+use soroban_sdk::{contractclient, contracttype, Address, BytesN, Env, String, Vec};
 
 /// One day of ledgers at a 5-second close time.
 pub const DAY_IN_LEDGERS: u32 = 17_280;
@@ -22,9 +19,9 @@ pub const INSTANCE_EXTEND_TO: u32 = 90 * DAY_IN_LEDGERS;
 /// pause, short enough to ship a fix during an incident.
 pub const UPGRADE_DELAY_LEDGERS: u32 = DAY_IN_LEDGERS;
 
-/// Seconds per ledger, used only to render an age in ledgers for display.
-/// Freshness itself is always judged in seconds.
-pub const SECONDS_PER_LEDGER: u64 = 5;
+/// Minimum ledgers between revoking a reporter and registering the same
+/// address again: one day at a 5-second close time.
+pub const RE_REGISTER_COOLDOWN_LEDGERS: u32 = DAY_IN_LEDGERS;
 
 /// Basis-point denominator: 10_000 bps = 100%.
 pub const BPS_DENOMINATOR: i128 = 10_000;
@@ -35,11 +32,6 @@ pub const MIN_PLAUSIBLE_BPS: u32 = 1;
 /// Widest coverage a reserve report may claim: 1_000_000 bps, or 10,000%.
 pub const MAX_PLAUSIBLE_BPS: u32 = 1_000_000;
 
-/// How many reporters one asset may hold unless the registry admin changes
-/// it. The registry stores the setting; the coverage ledger applies it when a
-/// reporter posts a figure for an asset for the first time.
-pub const DEFAULT_MAX_REPORTERS_PER_ASSET: u32 = 20;
-
 /// What a registered address is allowed to say.
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,15 +40,6 @@ pub enum Role {
     Auditor = 1,
     Transcriber = 2,
     SupplyPoster = 3,
-}
-
-/// Access tier in the reporter registry's role-based access control model.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum ReserveDenomination {
-    Xlm = 1,
-    Token = 2,
 }
 
 /// How much weight a reserve report carries. Ordered: higher is stronger.
@@ -194,25 +177,6 @@ pub struct ReporterInfo {
     pub added_at: u64,
 }
 
-/// Optional public details a reporter publishes about themselves.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterMetadata {
-    pub name: Option<Symbol>,
-    pub website_uri: Option<String>,
-    pub contact_hash: Option<Bytes>,
-    pub stellar_toml_domain: Option<String>,
-}
-
-/// One reporter in a reporter-registry `batch_register` call.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterEntry {
-    pub reporter: Address,
-    pub role: Role,
-    pub name: String,
-}
-
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssetRecord {
@@ -220,23 +184,6 @@ pub struct AssetRecord {
     pub code: String,
     pub issuer: Address,
     pub listed_at: u64,
-    pub display_name: Option<Symbol>,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WithdrawalRequest {
-    pub requester: Address,
-    pub amount: i128,
-    pub unlock_ledger: u32,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AssetMeta {
-    pub issuer: Address,
-    pub code: Symbol,
-    pub display_name: Option<Symbol>,
 }
 
 #[contracttype]
@@ -281,39 +228,6 @@ pub struct Coverage {
     pub report_as_of: u64,
 }
 
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CoverageSnapshot {
-    pub bps: u32,
-    pub supply: i128,
-    pub reserves: i128,
-    pub tier: Tier,
-    pub ledger: u32,
-    pub timestamp: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CoveredInfo {
-    pub bps: u32,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StaleInfo {
-    pub last_bps: u32,
-    pub age_ledgers: u32,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CoverageStatus {
-    Covered(CoveredInfo),
-    Stale(StaleInfo),
-    Uncovered,
-    Paused,
-}
-
 /// A proposed contract upgrade and the first ledger at which it may execute.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -322,6 +236,41 @@ pub struct PendingUpgrade {
     pub executable_at_ledger: u32,
 }
 
+/// A frozen point-in-time coverage view for one asset.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoverageSnapshot {
+    pub sac: Address,
+    pub min_tier: Tier,
+    pub coverage: Coverage,
+    pub ledger: u32,
+    pub timestamp: u64,
+}
+
+/// One holder's balance carried by a vault migration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultBalance {
+    pub holder: Address,
+    pub amount: i128,
+}
+
+/// Everything a destination vault accepts from the vault it replaces.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultMigration {
+    pub from: Address,
+    pub ledger: Address,
+    pub asset: Address,
+    pub min_bps: u32,
+    pub max_age: u64,
+    pub min_tier: Tier,
+    pub balances: Vec<VaultBalance>,
+}
+
+/// `ceil(a * b / 10_000)` for non-negative `a` and `b`, or `None` when the
+/// result does not fit in `i128`. Splitting `b` by the denominator keeps the
+/// intermediate products small enough to check.
 fn mul_div_ceil_bps(a: i128, b: i128) -> Option<i128> {
     let whole = b / BPS_DENOMINATOR;
     let part = b % BPS_DENOMINATOR;
@@ -371,17 +320,6 @@ pub fn coverage_bps(reserves: i128, supply: i128) -> u32 {
 #[contractclient(name = "RegistryClient")]
 pub trait RegistryInterface {
     fn role_of(env: Env, reporter: Address) -> Option<Role>;
-    fn has_minimum_stake(env: Env, reporter: Address) -> bool;
-    fn max_reporters(env: Env) -> u32;
-
-    /// Record the outcome of a ledger write so the registry can score the
-    /// reporter. Called after the ledger has already accepted or rejected it.
-    fn record_report_outcome(env: Env, ledger: Address, reporter: Address, accepted: bool);
-}
-
-#[contractclient(name = "SupplyTokenClient")]
-pub trait SupplyTokenInterface {
-    fn total_supply(env: Env) -> i128;
 }
 
 /// The SEP-41 transfer surface coverage-ledger uses to move a dispute bond or
@@ -397,22 +335,13 @@ pub trait SacTransferInterface {
 pub trait CoverageLedgerInterface {
     fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage>;
     fn is_covered(env: Env, sac: Address, min_bps: u32, max_age: u64, min_tier: Tier) -> bool;
-    fn coverage_status(
-        env: Env,
-        sac: Address,
-        min_bps: u32,
-        max_age: u64,
-        min_tier: Tier,
-    ) -> CoverageStatus;
-    fn get_coverage_history(env: Env, sac: Address, limit: u32) -> Vec<CoverageSnapshot>;
-    fn is_covered_at(
-        env: Env,
-        sac: Address,
-        min_bps: u32,
-        max_age: u64,
-        min_tier: Tier,
-        as_of_ledger: u32,
-    ) -> bool;
+    fn admin(env: Env) -> Address;
+}
+
+/// What a destination covered-vault accepts from the vault it replaces.
+#[contractclient(name = "VaultMigrationClient")]
+pub trait VaultMigrationInterface {
+    fn import_migration(env: Env, from_vault: Address, migration: VaultMigration);
 }
 
 #[cfg(test)]

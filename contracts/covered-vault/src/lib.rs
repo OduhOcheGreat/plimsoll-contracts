@@ -1,6 +1,6 @@
 //! Reference consumer: a single-asset deposit vault that refuses deposits
-//! while the asset is not covered according to the coverage ledger. Large
-//! withdrawals require a secondary approver, regardless of coverage status.
+//! while the asset is not covered according to the coverage ledger.
+//! Withdrawals are never blocked.
 #![no_std]
 // The deployment ABI and its generated Soroban wrapper take seven arguments plus Env.
 #![allow(clippy::too_many_arguments)]
@@ -11,12 +11,12 @@ mod health;
 pub use audit::{AuditAction, AuditEntry};
 
 use plimsoll_types::{
-    coverage_bps, CoverageLedgerClient, Tier, INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD,
-    PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
+    CoverageLedgerClient, Tier, VaultBalance, VaultMigration, VaultMigrationClient,
+    INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD, PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
 };
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contractmeta, contracttype,
-    panic_with_error, token, Address, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    Address, Env, Executable, Vec,
 };
 
 #[contracttype]
@@ -27,55 +27,15 @@ pub struct VaultConfig {
     pub min_bps: u32,
     pub max_age: u64,
     pub min_tier: Tier,
-    pub approver: Address,
-    pub large_withdrawal_threshold: i128,
 }
 
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Config,
+    MigratedTo,
+    MigratedFrom,
     Balance(Address),
-    PendingAdmin,
-    WithdrawalDelay,
-    PendingWithdrawal(Address),
-    /// Whether the reserve denomination whitelist gates deposits. Absent
-    /// means disabled, so vaults deployed before the whitelist keep
-    /// accepting their configured asset until an admin opts in.
-    ReserveWhitelistEnabled,
-    /// One approved reserve denomination.
-    ApprovedReserve(Address),
-    /// Bounded ring of recent reserve snapshots, oldest first.
-    ReserveSnapshots,
-    /// Minimum coverage ratio (bps) the asset must keep to stay healthy.
-    /// Absent means `VaultConfig::min_bps`.
-    CoverageFloor,
-    /// Whether the asset is currently marked at-risk. Absent means healthy.
-    AtRisk,
-    /// Timestamp until which an account's stake is locked from withdrawal.
-    Lock(Address),
-    /// Fee taken from each deposit, in basis points. Absent means none.
-    FeeBps,
-    /// The address a deposit fee is paid to.
-    FeeRecipient,
-}
-
-/// The vault's reserve position as recorded at one ledger: the configured
-/// asset and the vault's whole token balance at that moment.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReserveSnapshot {
-    pub asset: Address,
-    pub total_reserves: i128,
-    pub ledger: u32,
-    pub timestamp: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PendingWithdrawal {
-    amount: i128,
-    available_at: u64,
 }
 
 #[contracterror]
@@ -85,11 +45,8 @@ pub enum VaultError {
     InvalidAmount = 1,
     NotCovered = 2,
     InsufficientBalance = 3,
-    InvalidThreshold = 4,
-    NoPendingWithdrawal = 5,
-    WithdrawalDelayNotElapsed = 6,
-    NoPendingAdmin = 7,
-    InvalidDelay = 8,
+    Migrated = 4,
+    InvalidMigration = 5,
 }
 
 #[contractevent]
@@ -128,133 +85,35 @@ pub struct Withdrawn {
     pub amount: i128,
 }
 
-/// The vault admin froze this vault. Deposits and withdrawals are rejected
-/// while paused; only `unpause` (also admin-gated) restores them.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Paused {
+pub struct VaultMigrated {
     #[topic]
-    pub by: Address,
+    pub new_vault: Address,
+    pub total: i128,
+    pub accounts: u32,
 }
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Unpaused {
+pub struct MigrationImported {
     #[topic]
-    pub by: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EmergencyWithdrawalProposed {
-    #[topic]
-    pub owner: Address,
-    #[topic]
-    pub to: Address,
-    pub amount: i128,
-    pub unlock_at: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EmergencyWithdrawalExecuted {
-    #[topic]
-    pub owner: Address,
-    #[topic]
-    pub to: Address,
-    pub amount: i128,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EmergencyWithdrawalCancelled {
-    #[topic]
-    pub owner: Address,
-}
-
-/// The asset is not covered by the vault's config after a deposit that
-/// succeeded, so a keeper watching this vault can restate reserves.
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CoverageDropped {
-    #[topic]
-    pub asset: Address,
-}
-
-/// Coverage is below the vault's configured alert threshold. A keeper can watch
-/// for this event to restate reserves before deposits start failing.
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VaultAdminProposed {
-    #[topic]
-    pub new_admin: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VaultAdminTransferred {
-    #[topic]
-    pub old_admin: Address,
-    #[topic]
-    pub new_admin: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ThresholdsUpdated {
-    pub old_min_bps: u32,
-    pub old_max_age: u64,
-    pub old_min_tier: Tier,
-    pub new_min_bps: u32,
-    pub new_max_age: u64,
-    pub new_min_tier: Tier,
+    pub from_vault: Address,
+    pub total: i128,
+    pub accounts: u32,
 }
 
 #[contract]
 pub struct CoveredVault;
 
-fn bump_instance(env: &Env) {
-    env.storage()
-        .instance()
-        .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
-}
-
-fn paused_flag(env: &Env) -> bool {
-    env.storage()
-        .instance()
-        .get(&DataKey::Paused)
-        .unwrap_or(false)
-}
-
-/// Reject every fund-moving call while this vault is paused. Checked after
-/// caller authentication and before any other validation or storage write, so
-/// callers see `Paused` as the reason.
-fn require_not_paused(env: &Env) {
-    if paused_flag(env) {
-        panic_with_error!(env, VaultError::Paused);
-    }
-}
-
 fn config(env: &Env) -> VaultConfig {
     env.storage()
         .instance()
         .get(&DataKey::Config)
-        .unwrap_or_else(|| unreachable!("config is set in the constructor"))
+        .expect("config is set in the constructor")
 }
 
-fn admin(env: &Env) -> Address {
-    config(env).admin
-}
-
-fn pending_admin(env: &Env) -> Option<Address> {
-    env.storage().instance().get(&DataKey::PendingAdmin)
-}
-
-fn pending_admin(env: &Env) -> Option<Address> {
-    env.storage().instance().get(&DataKey::PendingAdmin)
-}
-
-/// The coverage check `deposit` makes, with the stored config.
+/// The coverage gate `deposit` applies, with the stored config.
 fn is_open(env: &Env, cfg: &VaultConfig) -> bool {
     CoverageLedgerClient::new(env, &cfg.ledger).is_covered(
         &cfg.asset,
@@ -331,40 +190,6 @@ fn reporter_is_dark(env: &Env, cfg: &VaultConfig, reporter: &Address, bond: &Bon
 #[contractimpl]
 #[allow(clippy::too_many_arguments)]
 impl CoveredVault {
-    /// Informational only. The gate still evaluates its own policy.
-    pub fn health_score(env: Env) -> Option<u32> {
-        let cfg = config(&env);
-        let coverage =
-            CoverageLedgerClient::new(&env, &cfg.ledger).coverage(&cfg.asset, &cfg.min_tier)?;
-        if coverage.supply <= 0 || coverage.reserves < 0 {
-            return None;
-        }
-        let quality = match coverage.tier {
-            Tier::AuditorSigned => 100,
-            Tier::IssuerSigned => 80,
-            Tier::Transcribed => 60,
-        };
-        health::score(
-            env.ledger().timestamp(),
-            cfg.max_age,
-            coverage.supply_timestamp,
-            coverage.report_as_of,
-            coverage.bps,
-            quality,
-        )
-    }
-
-    /// Initialises the vault.
-    ///
-    /// # Arguments
-    /// * `admin` - the vault administrator
-    /// * `ledger` - the coverage-ledger contract used as the deposit gate
-    /// * `asset` - the token this vault accepts
-    /// * `min_bps` - minimum coverage ratio in basis points to open the gate
-    /// * `max_age` - maximum age of supply and reserve data in seconds
-    /// * `min_tier` - minimum report tier required to open the gate
-    /// * `approver` - the address that must approve large withdrawals
-    /// * `large_withdrawal_threshold` - withdrawals above this need `approver`
     pub fn __constructor(
         env: Env,
         ledger: Address,
@@ -372,101 +197,30 @@ impl CoveredVault {
         min_bps: u32,
         max_age: u64,
         min_tier: Tier,
-        approver: Address,
-        large_withdrawal_threshold: i128,
     ) {
-        if large_withdrawal_threshold < 0 {
-            panic_with_error!(&env, VaultError::InvalidThreshold);
-        }
         let cfg = VaultConfig {
             ledger,
             asset,
             min_bps,
             max_age,
             min_tier,
-            approver,
-            large_withdrawal_threshold,
         };
         env.storage().instance().set(&DataKey::Config, &cfg);
-        env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
-            .set(&DataKey::WithdrawalDelay, &0u64);
-        bump_instance(&env);
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
     }
 
-    pub fn admin(env: Env) -> Address {
-        admin(&env)
-    }
-
-    /// Replace `min_bps`, `max_age`, and `min_tier` atomically. Only the
-    /// stored admin may call this.
-    pub fn update_thresholds(env: Env, min_bps: u32, max_age: u64, min_tier: Tier) {
-        admin(&env).require_auth();
-        let mut cfg = config(&env);
-        let old_min_bps = cfg.min_bps;
-        let old_max_age = cfg.max_age;
-        let old_min_tier = cfg.min_tier;
-        cfg.min_bps = min_bps;
-        cfg.max_age = max_age;
-        cfg.min_tier = min_tier;
-        env.storage().instance().set(&DataKey::Config, &cfg);
-        bump_instance(&env);
-        ThresholdsUpdated {
-            old_min_bps,
-            old_max_age,
-            old_min_tier,
-            new_min_bps: min_bps,
-            new_max_age: max_age,
-            new_min_tier: min_tier,
-        }
-        .publish(&env);
-    }
-
-    /// Set the fee taken from each deposit, in basis points, and the address
-    /// that receives it. Admin-gated; at most `MAX_FEE_BPS = 1_000` (10%).
-    ///
-    /// # Errors
-    /// * [`VaultError::InvalidFee`] when `fee_bps` is above `MAX_FEE_BPS`
-    pub fn set_fee(env: Env, fee_bps: u32, recipient: Address) {
-        config(&env).admin.require_auth();
-        if fee_bps > MAX_FEE_BPS {
-            panic_with_error!(&env, VaultError::InvalidFee);
-        }
-        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
-        env.storage()
-            .instance()
-            .set(&DataKey::FeeRecipient, &recipient);
-        bump_instance(&env);
-        FeeSet { recipient, fee_bps }.publish(&env);
-    }
-
-    /// The fee taken from each deposit, in basis points; `0` when it was never
-    /// set.
-    pub fn fee_bps(env: Env) -> u32 {
-        stored_fee_bps(&env)
-    }
-
-    /// The address that receives the fee, or `None` when it was never set.
-    pub fn fee_recipient(env: Env) -> Option<Address> {
-        stored_fee_recipient(&env)
-    }
-
-    /// Accept a deposit from `from` while coverage is open.
-    ///
-    /// # Arguments
-    /// * `from` - the depositor; must authorise this call
-    /// * `amount` - asset units to transfer in; must be positive
-    ///
-    /// # Errors
-    /// * [`VaultError::InvalidAmount`] when `amount ≤ 0`
-    /// * [`VaultError::NotCovered`] when the coverage gate is closed at call time
-    ///
-    /// # Events
-    /// * [`Deposited`] on success
     pub fn deposit(env: Env, from: Address, amount: i128) -> i128 {
         from.require_auth();
-        require_not_paused(&env);
+        if env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::MigratedTo)
+            .is_some()
+        {
+            panic_with_error!(&env, VaultError::Migrated);
+        }
         if amount <= 0 {
             panic_with_error!(&env, VaultError::InvalidAmount);
         }
@@ -509,63 +263,25 @@ impl CoveredVault {
             .checked_add(net)
             .unwrap_or_else(|| panic_with_error!(&env, VaultError::InvalidAmount));
         set_balance(&env, &from, new_balance);
-        bump_instance(&env);
-        Deposited {
-            from: from.clone(),
-            amount,
-            balance_after,
-        }
-        .publish(&env);
-        record_reserve_snapshot(&env, &cfg);
-        if let (true, Some(recipient)) = (fee > 0, recipient) {
-            FeeCharged {
-                from: from.clone(),
-                recipient,
-                fee,
-                net,
-            }
-            .publish(&env);
-        }
-        // Ask again now that the deposit is in the books. A deposit writes no
-        // figure `is_covered` reads, so a ledger that behaves as SPEC.md says
-        // answers as it did at the gate; this fires only when the answer moves
-        // between the two reads, which is what a keeper needs to hear about.
-        if !is_open(&env, &cfg) {
-            CoverageDropped { asset: cfg.asset }.publish(&env);
-        }
-        // Keep the floor marker current when a deposit can move it: either
-        // the floor is stricter than the gate just passed, or the asset was
-        // already marked at-risk. The default floor equals `min_bps`, so a
-        // healthy vault costs no extra ledger call here.
-        if marked_at_risk(&env) || coverage_floor(&env, &cfg) > cfg.min_bps {
-            refresh_at_risk(&env, &cfg);
-        }
-        let threshold = alert_threshold(&env);
-        if threshold > 0 {
-            let bps = current_coverage_bps(&env, &cfg).unwrap_or(0);
-            if bps < threshold {
-                CoverageAlert {
-                    asset: cfg.asset.clone(),
-                    bps,
-                    threshold_bps: threshold,
-                }
-                .publish(&env);
-            }
-        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        Deposited { from, amount }.publish(&env);
         new_balance
     }
 
-    /// Withdraw `amount` from the caller's vault balance. Never blocked by
-    /// coverage; an amount above `large_withdrawal_threshold` also needs the
-    /// approver's auth.
     pub fn withdraw(env: Env, to: Address, amount: i128) -> i128 {
         to.require_auth();
+        if env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::MigratedTo)
+            .is_some()
+        {
+            panic_with_error!(&env, VaultError::Migrated);
+        }
         if amount <= 0 {
             panic_with_error!(&env, VaultError::InvalidAmount);
-        }
-        let cfg = config(&env);
-        if amount > cfg.large_withdrawal_threshold {
-            cfg.approver.require_auth();
         }
         let current = balance_of(&env, &to);
         if amount > current {
@@ -573,146 +289,25 @@ impl CoveredVault {
         }
         let new_balance = current - amount;
         set_balance(&env, &to, new_balance);
+        let cfg = config(&env);
         token::TokenClient::new(&env, &cfg.asset).transfer(
             &env.current_contract_address(),
             &to,
             &amount,
         );
-        Withdrawn {
-            to,
-            amount,
-            balance_after: new_balance,
-        }
-        .publish(&env);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        Withdrawn { to, amount }.publish(&env);
         new_balance
     }
 
-    /// Queue a withdrawal of `amount` for the caller, to be released after the
-    /// configured delay by `execute_withdraw`.
-    pub fn request_withdraw(env: Env, to: Address, amount: i128) -> u64 {
-        to.require_auth();
-        require_not_paused(&env);
-        if amount <= 0 {
-            panic_with_error!(&env, VaultError::InvalidAmount);
-        }
-        let cfg = config(&env);
-        if amount > cfg.large_withdrawal_threshold {
-            cfg.approver.require_auth();
-        }
-        let current = balance_of(&env, &to);
-        if amount > current {
-            panic_with_error!(&env, VaultError::InsufficientBalance);
-        }
-        if amount > cfg.large_withdrawal_threshold {
-            cfg.approver.require_auth();
-        }
-        // The balance only moves in `execute_withdraw`, so a queued withdrawal
-        // that is never executed cannot strand funds.
-        let available_at = match env.ledger().timestamp().checked_add(withdrawal_delay(&env)) {
-            Some(available_at) => available_at,
-            None => panic_with_error!(&env, VaultError::InvalidDelay),
-        };
-        let key = DataKey::PendingWithdrawal(to.clone());
-        env.storage().persistent().set(
-            &key,
-            &PendingWithdrawal {
-                amount,
-                available_at,
-            },
-        );
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-        bump_instance(&env);
-        WithdrawalQueued {
-            to,
-            amount,
-            available_at,
-        }
-        .publish(&env);
-        available_at
-    }
-
-    /// Execute a queued withdrawal once its delay has elapsed.
-    pub fn execute_withdraw(env: Env, to: Address) -> i128 {
-        to.require_auth();
-        require_not_paused(&env);
-        require_not_locked(&env, &to);
-        let pending = match pending_withdrawal(&env, &to) {
-            Some(pending) => pending,
-            None => panic_with_error!(&env, VaultError::NoPendingWithdrawal),
-        };
-        if env.ledger().timestamp() < pending.available_at {
-            panic_with_error!(&env, VaultError::WithdrawalDelayNotElapsed);
-        }
-        let balance = balance_of(&env, &to);
-        if pending.amount > balance {
-            panic_with_error!(&env, VaultError::InsufficientBalance);
-        }
-        let balance_after = balance - pending.amount;
-        env.storage()
-            .persistent()
-            .remove(&DataKey::PendingWithdrawal(to.clone()));
-        set_balance(&env, &to, balance_after);
-        let cfg = config(&env);
-        token::TokenClient::new(&env, &cfg.asset).transfer(
-            &env.current_contract_address(),
-            &to,
-            &pending.amount,
-        );
-        bump_instance(&env);
-        Withdrawn {
-            to,
-            amount: pending.amount,
-            balance_after,
-        }
-        .publish(&env);
-        new_balance
-    }
-
-    /// Set the delay applied to queued withdrawals. Only the stored admin may
-    /// call this.
-    pub fn set_withdrawal_delay(env: Env, delay_seconds: u64) {
-        admin(&env).require_auth();
-        if env
-            .ledger()
-            .timestamp()
-            .checked_add(delay_seconds)
-            .is_none()
-        {
-            panic_with_error!(&env, VaultError::InvalidDelay);
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::WithdrawalDelay, &delay_seconds);
-        bump_instance(&env);
-    }
-
-    pub fn withdrawal_delay_seconds(env: Env) -> u64 {
-        withdrawal_delay(&env)
-    }
-
-    /// The vault balance of `of`.
     pub fn balance(env: Env, of: Address) -> i128 {
         balance_of(&env, &of)
     }
 
-    /// The vault's actual on-chain token balance, read from the asset's SAC
-    /// rather than the internally tracked per-depositor sum.
-    pub fn get_balance(env: Env) -> i128 {
-        let cfg = config(&env);
-        token::TokenClient::new(&env, &cfg.asset).balance(&env.current_contract_address())
-    }
-
-    /// Return the vault's immutable configuration.
     pub fn config(env: Env) -> VaultConfig {
         config(&env)
     }
 
-    /// Return `true` when a positive deposit would pass the coverage gate now.
+    /// Whether a positive deposit would pass the coverage gate right now.
     pub fn can_deposit(env: Env) -> bool {
         let cfg = config(&env);
         cfg.approver.require_auth();
@@ -769,104 +364,140 @@ impl CoveredVault {
         refresh_at_risk(&env, &cfg)
     }
 
-    /// Whether the vault records its reserves in native XLM or in its token.
-    pub fn reserve_denomination(env: Env) -> ReserveDenomination {
-        if let Some(denomination) = env
+    /// Move all accounting and tokens for `holders` to a newly deployed vault.
+    /// Authorised by the coverage ledger's admin. Fails unless the listed
+    /// holders' balances sum to the vault's token balance.
+    pub fn migrate(env: Env, new_vault: Address, holders: Vec<Address>) {
+        let cfg = config(&env);
+        CoverageLedgerClient::new(&env, &cfg.ledger)
+            .admin()
+            .require_auth();
+        if env
             .storage()
             .instance()
-            .get::<_, ReserveDenomination>(&DataKey::ReserveDenomination)
+            .get::<_, Address>(&DataKey::MigratedTo)
+            .is_some()
         {
-            return denomination;
+            panic_with_error!(&env, VaultError::Migrated);
         }
-        let cfg = config(&env);
-        let name = token::TokenClient::new(&env, &cfg.asset).name();
-        if name == String::from_str(&env, "native") {
-            ReserveDenomination::Xlm
-        } else {
-            ReserveDenomination::Token
+        if new_vault == env.current_contract_address()
+            || !matches!(new_vault.executable(), Some(Executable::Wasm(_)))
+        {
+            panic_with_error!(&env, VaultError::InvalidMigration);
         }
-    }
 
-    /// Add a pending delayed withdrawal request. The caller must authorise it.
-    pub fn add_withdrawal_request(env: Env, requester: Address, amount: i128, unlock_ledger: u32) {
-        requester.require_auth();
-        audit::record(&env, AuditAction::WithdrawalQueued, &requester, amount);
-        add_withdrawal_request(&env, requester, amount, unlock_ledger);
-    }
-
-    /// Return all pending withdrawal requests, paginated by cursor and limit.
-    pub fn get_withdrawal_queue(
-        env: Env,
-        cursor: Option<u32>,
-        limit: u32,
-    ) -> Vec<(Address, i128, u32)> {
-        get_withdrawal_queue(&env, cursor, limit)
-    }
-
-    /// The pending admin proposal, if any.
-    pub fn pending_admin(env: Env) -> Option<Address> {
-        pending_admin(&env)
-    }
-
-    /// Lock `account`'s stake for `duration_secs`, starting now. Withdrawals
-    /// from the account fail with `StakeLocked` until the lock expires.
-    pub fn lock_stake(env: Env, account: Address, duration_secs: u64) {
-        require_ledger_admin(&env);
-        if duration_secs == 0 {
-            panic_with_error!(&env, VaultError::InvalidLockDuration);
+        let mut balances = Vec::new(&env);
+        let mut total: i128 = 0;
+        let mut accounts: u32 = 0;
+        for holder in holders.iter() {
+            let amount = balance_of(&env, &holder);
+            if amount > 0 {
+                total = total
+                    .checked_add(amount)
+                    .unwrap_or_else(|| panic_with_error!(&env, VaultError::InvalidMigration));
+                balances.push_back(VaultBalance {
+                    holder: holder.clone(),
+                    amount,
+                });
+                accounts = accounts.saturating_add(1);
+            }
         }
-        let until = env.ledger().timestamp().saturating_add(duration_secs);
-        let key = DataKey::Lock(account.clone());
-        env.storage().persistent().set(&key, &until);
+        let token_client = token::TokenClient::new(&env, &cfg.asset);
+        if token_client.balance(&env.current_contract_address()) != total {
+            panic_with_error!(&env, VaultError::InvalidMigration);
+        }
+
         env.storage()
             .instance()
-            .set(&DataKey::PendingAdmin, &new_admin);
-        bump_instance(&env);
-        VaultAdminProposed { new_admin }.publish(&env);
-    }
-
-    /// Accept a pending admin proposal. Must be called by the proposed admin.
-    pub fn accept_vault_admin(env: Env) {
-        let new_admin = match pending_admin(&env) {
-            Some(new_admin) => new_admin,
-            None => panic_with_error!(&env, VaultError::NoPendingAdmin),
+            .set(&DataKey::MigratedTo, &new_vault);
+        for entry in balances.iter() {
+            set_balance(&env, &entry.holder, 0);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        if total > 0 {
+            token_client.transfer(&env.current_contract_address(), &new_vault, &total);
+        }
+        let migration = VaultMigration {
+            from: env.current_contract_address(),
+            ledger: cfg.ledger,
+            asset: cfg.asset,
+            min_bps: cfg.min_bps,
+            max_age: cfg.max_age,
+            min_tier: cfg.min_tier,
+            balances,
         };
-        new_admin.require_auth();
-        let old_admin = config(&env).admin;
-        let mut cfg = config(&env);
-        cfg.admin = new_admin.clone();
-        env.storage().instance().set(&DataKey::Config, &cfg);
-        env.storage().instance().set(&DataKey::Admin, &new_admin);
-        env.storage().instance().remove(&DataKey::PendingAdmin);
-        bump_instance(&env);
-        VaultAdminTransferred {
-            old_admin,
-            new_admin,
+        VaultMigrationClient::new(&env, &new_vault)
+            .import_migration(&env.current_contract_address(), &migration);
+        VaultMigrated {
+            new_vault,
+            total,
+            accounts,
         }
         .publish(&env);
     }
 
-    /// Alias of `propose_vault_admin`.
-    pub fn propose_admin(env: Env, new_admin: Address) {
-        Self::propose_vault_admin(env, new_admin)
-    }
-
-    /// Alias of `accept_vault_admin`.
-    pub fn accept_admin(env: Env) {
-        Self::accept_vault_admin(env)
-    }
-
-    /// The timestamp at which `account`'s stake lock expires, if one is stored.
-    pub fn stake_lock_until(env: Env, account: Address) -> Option<u64> {
-        lock_until(&env, &account)
-    }
-
-    /// Whether `account` is locked from withdrawing right now.
-    pub fn is_stake_locked(env: Env, account: Address) -> bool {
-        match lock_until(&env, &account) {
-            Some(until) => env.ledger().timestamp() < until,
-            None => false,
+    /// Accept a migration from `from_vault`. Authorised by the ledger admin
+    /// and by the calling vault, and only once per destination vault.
+    pub fn import_migration(env: Env, from_vault: Address, migration: VaultMigration) {
+        let cfg = config(&env);
+        CoverageLedgerClient::new(&env, &cfg.ledger)
+            .admin()
+            .require_auth();
+        from_vault.require_auth();
+        if env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::MigratedFrom)
+            .is_some()
+        {
+            panic_with_error!(&env, VaultError::Migrated);
         }
+        if from_vault == env.current_contract_address()
+            || migration.from != from_vault
+            || migration.ledger != cfg.ledger
+            || migration.asset != cfg.asset
+            || migration.min_bps != cfg.min_bps
+            || migration.max_age != cfg.max_age
+            || migration.min_tier != cfg.min_tier
+        {
+            panic_with_error!(&env, VaultError::InvalidMigration);
+        }
+        let mut total: i128 = 0;
+        let mut accounts: u32 = 0;
+        for entry in migration.balances.iter() {
+            if entry.amount <= 0 {
+                panic_with_error!(&env, VaultError::InvalidMigration);
+            }
+            total = total
+                .checked_add(entry.amount)
+                .unwrap_or_else(|| panic_with_error!(&env, VaultError::InvalidMigration));
+            accounts = accounts.saturating_add(1);
+        }
+        let token_client = token::TokenClient::new(&env, &cfg.asset);
+        if token_client.balance(&env.current_contract_address()) < total {
+            panic_with_error!(&env, VaultError::InvalidMigration);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MigratedFrom, &from_vault);
+        for entry in migration.balances.iter() {
+            let current = balance_of(&env, &entry.holder);
+            let new_balance = current
+                .checked_add(entry.amount)
+                .unwrap_or_else(|| panic_with_error!(&env, VaultError::InvalidMigration));
+            set_balance(&env, &entry.holder, new_balance);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        MigrationImported {
+            from_vault,
+            total,
+            accounts,
+        }
+        .publish(&env);
     }
 }
 
