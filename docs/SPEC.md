@@ -380,6 +380,22 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `get_supply(sac)` | — | `Option<SupplySnapshot>` | — | — |
 | `get_report(sac, tier: Tier)` | — | `Option<ReserveReport>` (the freshest report at that tier that counts) | — | — |
 | `get_reports(sac)` | — | `Vec<ReserveReport>` (every stored report that counts: strongest tier first, then first-post order within a tier) | — | — |
+| `get_recent_reports(n: u32)` | — | `Vec<RecentReport>` (the min(n, 50) most recently posted reports across all assets, newest first) | — | — |
+| `coverage(sac, min_tier: Tier)` | — | `Option<Coverage>` | — | — |
+| `coverage_bps(sac: Address, max_age: u64)` | — | `Option<u128>` (basis-point coverage as u128; `None` when no live report or supply is within `max_age` seconds) | — | — |
+| `is_covered(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `bool` | — | — |
+| `dispute_report(watcher: Address, sac: Address, as_of: u64)` | watcher (must have `Role::Watcher`) | `()` | `AssetNotListed`, `NotAWatcher`, `AlreadyDisputed` | `report_disputed {sac, as_of} disputer, hold_until_ledger` |
+| `get_dispute_status(sac: Address, as_of: u64)` | — | `Option<DisputeRecord>` | — | — |
+| `resolve_dispute(sac: Address, as_of: u64)` | admin | `()` | `DisputeNotFound` | `dispute_resolved {sac, as_of}` |
+| `set_dispute_hold(n: u32)` | admin | `()` | — | — |
+| `get_dispute_hold()` | — | `u32` | — | — |
+| `can_post_report(reporter: Address, asset: Address)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `RateLimited`, `TooManyReporters` | — |
+| `get_all_reports(sac)` | — | `Vec<ReserveReport>` (live, non-expired counting reports, strongest tier first, capped at `MAX_ALL_REPORTS = 20`) | — | — |
+| `last_updated(asset: Address)` | — | `Option<u64>` (the ledger timestamp of the asset's most recent reserve post; `None` when unlisted or never reported) | — | — |
+| `get_all_latest_reports(cursor: Option<u32>, limit: u32)` | — | `Vec<ReserveReport>` (one figure per (asset, reporter) pair, up to `MAX_PAIRS_PER_CALL = 50`) | — | — |
+| `get_reports_by_tier(tier: Tier, cursor: Option<u32>, limit: u32)` | — | `Vec<ReserveReport>` (reports at `tier` only, in listing order, up to `MAX_PAIRS_PER_CALL = 50`) | — | — |
+| `historical_coverage_bps(asset: Address, max_age: u32, as_of_ledger: u32)` | — | `Option<u128>` (coverage as the figures posted by `as_of_ledger` gave it; `None` outside the `max_age`-ledger window) | — | — |
+| `reporter_contribution_bps(sac: Address, reporter: Address)` | — | `Option<u32>` (the reporter's share of all counting reserves, in basis points) | — | — |
 | `reporter_last_post(reporter: Address, asset: Address)` | — | `Option<u64>` (the ledger timestamp of that reporter's most recent post for the asset) | — | — |
 | `asset_reporter_pairs(cursor: Option<u32>, limit: u32)` | — | `Vec<(Address, Address)>` (up to `MAX_PAIRS_PER_CALL = 50` (asset, reporter) pairs) | — | — |
 | `coverage(sac, min_tier: Tier)` | — | `Option<Coverage>` | — | — |
@@ -476,6 +492,55 @@ Rules:
   returns `true`. This matters at exact round numbers such as `min_bps = 10_000`
   (100 %): an asset with reserves equal to its circulating supply passes the
   gate.
+- `is_covered_at` evaluates the latest stored supply snapshot and the latest
+  stored report per reporter as they stood no later than `as_of_ledger`. It
+  raises `FutureLedger` when `as_of_ledger` exceeds the executing ledger, and
+  raises `Paused` while the ledger is paused. The target ledger's timestamp is
+  estimated from the current ledger timestamp and the five-second ledger
+  cadence; `max_age` remains in seconds. Historical queries use posted supply
+  snapshots, not a live native-supply token. The ledger does not retain prior
+  versions of replaced snapshots or reports, so it cannot reconstruct a
+  figure that has since been replaced; such a value is excluded if its current
+  stored version was posted after `as_of_ledger`. Entries written before this
+  query was introduced have no posting-ledger metadata and are eligible only
+  for a query at the current ledger.
+- `last_updated(asset)` answers when the asset was last reported on: the latest
+  `posted_at` across every tier, including a not-yet-migrated v0.1 entry. The
+  registry is not consulted, so a figure whose reporter was later revoked still
+  counts as a post, and a stale figure answers with when it was posted;
+  `get_reports` answers which figures count now. `None` means the asset is
+  unlisted or has never been reported on, which is not the same answer as a very
+  old post. Like `coverage`, a registered alias is followed.
+- `get_reports_by_tier` walks only the reporter index for the requested
+  `tier`, so a tier-filtered reader does not read the other tiers. Each stored
+  reporter appears once, in first-post order, and the same `cursor`/`limit`
+  rules and `MAX_PAIRS_PER_CALL` cap as `asset_reporter_pairs` apply. The
+  registry is not consulted. Reserve events already carry the tier as a topic,
+  so an off-chain reader filters by tier at the source and a contract reader
+  uses this view for the same filter on chain.
+- `asset_reporter_pairs` and `get_all_latest_reports` walk the pair index the
+  same way: assets in listing order, tiers strongest first within an asset,
+  first-post order within a tier, one entry per reporter per asset.
+  `get_all_latest_reports` carries that reporter's freshest figure (latest
+  `as_of`, ties to the stronger tier). Both page with `cursor` (the index of the
+  first pair, `0` when absent) and `limit`, capped at `MAX_PAIRS_PER_CALL = 50`;
+  an empty page means the cursor is at or past the last pair. Neither consults
+  the registry, so a revoked reporter's figure is still listed. A figure that
+  exists only as a not-yet-migrated v0.1 entry is listed by neither: the pair
+  index is the per-tier reporter index.
+- `historical_coverage_bps(asset, max_age, as_of_ledger)` reads the figures
+  posted no later than `as_of_ledger` and returns
+  `coverage_bps(reserves, supply)` widened to `u128`. The supply snapshot and
+  the chosen report (the freshest at `Transcribed` or stronger posted by then)
+  must both have been posted at most `max_age` **ledgers** before
+  `as_of_ledger`, inclusive — the ledger equivalent of `is_covered`'s seconds.
+  It returns `None` when `as_of_ledger` is in the future (the view cannot fail,
+  so it answers `None` rather than raising `FutureLedger`), when either side has
+  no figure posted by then, or when either is older than `max_age`. The target
+  is a ledger, not a timestamp, so no cadence is assumed. Like `is_covered_at`
+  it reads the stored figures: replaced and retracted ones are not retained, so
+  a ratio they gave cannot be reconstructed here, and the events are the source
+  for that.
 
 - `alias_asset(old, new)` creates or replaces the alias mapping `old → new`.
   Both `old` and `new` must be listed assets; `old == new` is rejected with
