@@ -78,8 +78,7 @@ who must sign; reads need no signature.
 | `set_withdrawal_delay(delay_seconds)` | vault deployer/admin | Host auth failure; `InvalidDelay` (`8`) if the timestamp would overflow |
 
 `__constructor` is called once by the deployer when the contract is deployed
-and is not callable afterwards. The deployer supplies the vault admin address
-as a constructor argument.
+and is not callable afterwards. It is the only point at which an admin is set.
 
 ## What "unauthorised" looks like
 

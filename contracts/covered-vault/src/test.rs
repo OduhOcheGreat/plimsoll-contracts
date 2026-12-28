@@ -1,11 +1,11 @@
 extern crate std;
 
 use super::*;
-use coverage_ledger::{CoverageLedger, CoverageLedgerClient as LedgerClient, LedgerError};
+use coverage_ledger::CoverageLedger;
 use plimsoll_types::Role;
 use reporter_registry::{ReporterRegistry, ReporterRegistryClient};
 use soroban_sdk::{
-    testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     xdr::{ContractEvent, ContractEventBody},
     Address, BytesN, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
@@ -22,11 +22,10 @@ struct Fixture {
     ledger: LedgerClient<'static>,
     registry: ReporterRegistryClient<'static>,
     token: TokenClient<'static>,
-    sac: Address,
     issuer: Address,
     poster: Address,
+    auditor: Address,
     user: Address,
-    approver: Address,
 }
 
 fn setup() -> Fixture {
@@ -34,7 +33,6 @@ fn setup() -> Fixture {
     env.mock_all_auths();
     env.ledger().set_timestamp(T0);
     env.ledger().set_sequence_number(1_000);
-
     let admin = Address::generate(&env);
     let vault_admin = Address::generate(&env);
     let registry_id = env.register(ReporterRegistry, (admin.clone(),));
@@ -48,15 +46,13 @@ fn setup() -> Fixture {
     let handle = env.register_stellar_asset_contract_v2(sac_admin);
     let sac = handle.address();
     let issuer = handle.issuer().address();
-    ledger.list_asset(&sac, &None);
-
+    ledger.list_asset(&sac);
     let poster = Address::generate(&env);
     registry.set_reporter(
         &poster,
         &Role::SupplyPoster,
         &String::from_str(&env, "indexer"),
     );
-
     let approver = Address::generate(&env);
     let vault_id = env.register(
         CoveredVault,
@@ -73,11 +69,9 @@ fn setup() -> Fixture {
     );
     registry.set_slash_authority(&vault_id);
     let vault = CoveredVaultClient::new(&env, &vault_id);
-
     let user = Address::generate(&env);
     StellarAssetClient::new(&env, &sac).mint(&user, &(1_000 * UNIT));
     let token = TokenClient::new(&env, &sac);
-
     Fixture {
         env,
         vault_admin,
@@ -85,202 +79,88 @@ fn setup() -> Fixture {
         ledger,
         registry,
         token,
-        sac,
         issuer,
         poster,
+        auditor,
         user,
-        approver,
     }
 }
 
-fn report(f: &Fixture, supply: i128, reserves: i128) {
-    let seq = f.env.ledger().sequence();
+fn open_gate(f: &Fixture) {
     f.ledger.post_supply(
         &f.poster,
-        &f.sac,
-        &supply,
-        &seq,
+        &f.token.address,
+        &(100 * UNIT),
+        &f.env.ledger().sequence(),
         &BytesN::from_array(&f.env, &[1; 32]),
     );
     f.ledger.post_reserve(
         &f.issuer,
-        &f.sac,
-        &reserves,
-        &f.env.ledger().timestamp(),
+        &f.token.address,
+        &(100 * UNIT),
+        &T0,
         &BytesN::from_array(&f.env, &[2; 32]),
-        &String::from_str(&f.env, "https://issuer.example/reserves.pdf"),
+        &String::from_str(&f.env, "https://example.org/reserve.pdf"),
     );
 }
 
-fn authorize_recipient_withdrawal(f: &Fixture, amount: i128) {
-    let invoke = MockAuthInvoke {
-        contract: &f.vault.address,
-        fn_name: "withdraw",
-        args: (f.user.clone(), amount).into_val(&f.env),
-        sub_invokes: &[],
-    };
-    let auth = MockAuth {
-        address: &f.user,
-        invoke: &invoke,
-    };
-    f.env.mock_auths(&[auth]);
-}
-
 #[test]
-fn deposit_allowed_when_covered() {
+fn deposit_is_gated_and_withdraw_never_is() {
     let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    let bal = f.vault.deposit(&f.user, &(100 * UNIT));
-    assert_eq!(bal, 100 * UNIT);
-    assert_eq!(f.vault.balance(&f.user), 100 * UNIT);
-    assert_eq!(f.token.balance(&f.vault.address), 100 * UNIT);
-    assert_eq!(f.token.balance(&f.user), 900 * UNIT);
-}
-
-#[test]
-fn deposit_refused_when_under_backed() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 999 * UNIT);
-    let res = f.vault.try_deposit(&f.user, &(100 * UNIT));
-    assert_eq!(res, Err(Ok(VaultError::NotCovered.into())));
-    assert_eq!(f.token.balance(&f.user), 1_000 * UNIT);
-}
-
-#[test]
-fn deposit_refused_without_any_report() {
-    let f = setup();
-    let res = f.vault.try_deposit(&f.user, &UNIT);
-    assert_eq!(res, Err(Ok(VaultError::NotCovered.into())));
-}
-
-#[test]
-fn deposit_refused_when_stale() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.env.ledger().set_timestamp(T0 + DAY + 1);
-    let res = f.vault.try_deposit(&f.user, &UNIT);
-    assert_eq!(res, Err(Ok(VaultError::NotCovered.into())));
-}
-
-#[test]
-fn withdraw_works_even_when_not_covered() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    // Coverage lapses; the user can still get out.
-    f.env.ledger().set_timestamp(T0 + 10 * DAY);
-    f.vault.request_withdraw(&f.user, &(40 * UNIT));
-    let bal = f.vault.execute_withdraw(&f.user);
-    assert_eq!(bal, 60 * UNIT);
-    assert_eq!(f.token.balance(&f.user), 940 * UNIT);
-}
-
-#[test]
-fn withdrawal_at_threshold_does_not_require_approver() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    authorize_recipient_withdrawal(&f, 50 * UNIT);
-    let balance = f.vault.withdraw(&f.user, &(50 * UNIT));
-    assert_eq!(balance, 50 * UNIT);
-}
-
-#[test]
-fn withdrawal_above_threshold_requires_approver() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    authorize_recipient_withdrawal(&f, 51 * UNIT);
-    let result = f.vault.try_withdraw(&f.user, &(51 * UNIT));
-    assert!(result.is_err());
-    assert_eq!(f.vault.balance(&f.user), 100 * UNIT);
-}
-
-#[test]
-fn withdrawal_above_threshold_succeeds_with_approver() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    f.env.mock_all_auths();
-    let balance = f.vault.withdraw(&f.user, &(51 * UNIT));
-    assert_eq!(balance, 49 * UNIT);
-}
-
-#[test]
-fn withdraw_more_than_balance_fails() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(10 * UNIT));
-    let res = f.vault.try_request_withdraw(&f.user, &(11 * UNIT));
-    assert_eq!(res, Err(Ok(VaultError::InsufficientBalance.into())));
-}
-
-#[test]
-fn zero_amounts_rejected() {
-    let f = setup();
+    assert!(!f.vault.can_deposit());
+    assert_eq!(
+        f.vault.try_deposit(&f.user, &UNIT),
+        Err(Ok(VaultError::NotCovered.into()))
+    );
+    open_gate(&f);
+    assert!(f.vault.can_deposit());
+    assert_eq!(f.vault.deposit(&f.user, &(40 * UNIT)), 40 * UNIT);
+    assert_eq!(f.vault.balance(&f.user), 40 * UNIT);
+    assert_eq!(f.vault.get_balance(), 40 * UNIT);
+    assert_eq!(f.vault.withdraw(&f.user, &(10 * UNIT)), 30 * UNIT);
+    // Large withdrawal needs the approver's auth (mock_all_auths allows it).
+    assert_eq!(f.vault.withdraw(&f.user, &(30 * UNIT)), 0);
+    assert_eq!(
+        f.vault.try_withdraw(&f.user, &1),
+        Err(Ok(VaultError::InsufficientBalance.into()))
+    );
     assert_eq!(
         f.vault.try_deposit(&f.user, &0),
         Err(Ok(VaultError::InvalidAmount.into()))
     );
-    assert_eq!(
-        f.vault.try_request_withdraw(&f.user, &0),
-        Err(Ok(VaultError::InvalidAmount.into()))
-    );
 }
 
 #[test]
-fn get_balance_reads_the_on_chain_token_balance() {
+fn delayed_withdrawal_and_admin_flow() {
     let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    assert_eq!(f.vault.get_balance(), 0);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    assert_eq!(f.vault.get_balance(), 100 * UNIT);
-    assert_eq!(f.vault.get_balance(), f.token.balance(&f.vault.address));
-    f.vault.withdraw(&f.user, &(40 * UNIT));
-    assert_eq!(f.vault.get_balance(), 60 * UNIT);
-}
-
-#[test]
-fn withdrawal_delay_blocks_execution_until_available() {
-    let f = setup();
-    report(&f, 1_000 * UNIT, 1_000 * UNIT);
-    f.vault.deposit(&f.user, &(100 * UNIT));
-    f.vault.set_withdrawal_delay(&3_600);
-    assert_eq!(f.vault.withdrawal_delay_seconds(), 3_600);
-    assert_eq!(f.vault.request_withdraw(&f.user, &(40 * UNIT)), T0 + 3_600);
+    open_gate(&f);
+    f.vault.deposit(&f.user, &(40 * UNIT));
+    f.vault.set_withdrawal_delay(&60);
+    assert_eq!(f.vault.withdrawal_delay_seconds(), 60);
+    let available = f.vault.request_withdraw(&f.user, &(10 * UNIT));
+    assert_eq!(available, T0 + 60);
     assert_eq!(
         f.vault.try_execute_withdraw(&f.user),
         Err(Ok(VaultError::WithdrawalDelayNotElapsed.into()))
     );
-
-    f.env.ledger().set_timestamp(T0 + 3_600);
-    assert_eq!(f.vault.execute_withdraw(&f.user), 60 * UNIT);
-}
-
-#[test]
-fn withdrawal_delay_can_be_updated_by_admin_only() {
-    let f = setup();
-    f.vault.set_withdrawal_delay(&60);
-    f.vault.set_withdrawal_delay(&120);
-    assert_eq!(f.vault.withdrawal_delay_seconds(), 120);
-
-    f.env.mock_auths(&[]);
-    assert!(f.vault.try_set_withdrawal_delay(&0).is_err());
-    assert_eq!(f.vault.withdrawal_delay_seconds(), 120);
-}
-
-#[test]
-fn withdrawal_requires_a_pending_request() {
-    let f = setup();
+    f.env.ledger().set_timestamp(T0 + 60);
+    assert_eq!(f.vault.execute_withdraw(&f.user), 30 * UNIT);
     assert_eq!(
         f.vault.try_execute_withdraw(&f.user),
         Err(Ok(VaultError::NoPendingWithdrawal.into()))
     );
-}
-
-#[test]
-fn withdrawal_delay_rejects_timestamp_overflow() {
-    let f = setup();
+    let new_admin = Address::generate(&f.env);
+    f.vault.propose_admin(&new_admin);
+    assert_eq!(f.vault.pending_admin(), Some(new_admin.clone()));
+    f.vault.accept_admin();
+    assert_eq!(f.vault.admin(), new_admin);
+    f.vault
+        .update_thresholds(&9_000, &DAY, &Tier::AuditorSigned);
+    assert_eq!(f.vault.config().min_bps, 9_000);
+    assert_eq!(
+        f.vault.try_accept_admin(),
+        Err(Ok(VaultError::NoPendingAdmin.into()))
+    );
     assert_eq!(
         f.vault.try_set_withdrawal_delay(&u64::MAX),
         Err(Ok(VaultError::InvalidDelay.into()))

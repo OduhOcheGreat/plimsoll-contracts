@@ -53,63 +53,7 @@
         "<account>"
       ],
       "data": {
-        "amount": 400000000,
-        "balance_after": 390000000
-      }
-    },
-    {
-      "name": "reserve_snapshot_recorded",
-      "topics": [
-        "reserve_snapshot_recorded",
-        "<contract>"
-      ],
-      "data": {
-        "ledger": 1000,
-        "total_reserves": 390000000
-      }
-    },
-    {
-      "name": "fee_charged",
-      "topics": [
-        "fee_charged",
-        "<account>",
-        "<account>"
-      ],
-      "data": {
-        "fee": 10000000,
-        "net": 390000000
-      }
-    },
-    {
-      "name": "reserve_snapshot_recorded",
-      "topics": [
-        "reserve_snapshot_recorded",
-        "<contract>"
-      ],
-      "data": {
-        "ledger": 1000,
-        "total_reserves": 390000000
-      }
-    },
-    {
-      "name": "reserve_approval_changed",
-      "topics": [
-        "reserve_approval_changed",
-        "<contract>"
-      ],
-      "data": {
-        "approved": "False"
-      }
-    },
-    {
-      "name": "withdrawal_queued",
-      "topics": [
-        "withdrawal_queued",
-        "<account>"
-      ],
-      "data": {
-        "amount": 100000000,
-        "available_at": 1700000000
+        "amount": 400000000
       }
     },
     {

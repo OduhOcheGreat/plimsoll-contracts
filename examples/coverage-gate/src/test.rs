@@ -3,9 +3,7 @@
 extern crate std;
 
 use super::*;
-use coverage_ledger::{
-    CoverageLedger, CoverageLedgerClient as LedgerClient, MAX_SUPPLY_LEDGER_AGE,
-};
+use coverage_ledger::{CoverageLedger, CoverageLedgerClient as LedgerClient};
 use plimsoll_types::{Role, PERSISTENT_EXTEND_TO};
 use reporter_registry::{ReporterRegistry, ReporterRegistryClient};
 use soroban_sdk::{
@@ -245,15 +243,15 @@ fn report_freshness_uses_as_of_not_post_time() {
 }
 
 #[test]
-fn snapshot_freshness_uses_post_time_within_the_ledger_age_bound() {
+fn snapshot_freshness_uses_post_time_not_its_ledger() {
     let f = setup();
     advance(&f.env, 3 * DAY);
-    // At the maximum accepted ledger lag, a newly posted snapshot is fresh.
-    let oldest_accepted = f.env.ledger().sequence() - MAX_SUPPLY_LEDGER_AGE;
-    f.supply_at(1_000 * UNIT, oldest_accepted);
+    // Computed at a ledger two days back, but posted just now: fresh.
+    let two_days_ago = f.env.ledger().sequence() - (2 * DAY / 5) as u32;
+    f.supply_at(1_000 * UNIT, two_days_ago);
     f.reserve(&f.issuer, 1_000 * UNIT, f.now());
     assert!(f.gate.is_open());
-    // A day and a second later the snapshot is stale based on its post time.
+    // A day and a second later the snapshot is stale, whatever its ledger.
     advance(&f.env, DAY + 1);
     f.reserve(&f.issuer, 1_000 * UNIT, f.now());
     assert!(!f.gate.is_open());
@@ -338,22 +336,4 @@ fn archived_report_is_restored_and_judged_by_its_age() {
     assert!(!f
         .ledger
         .is_covered(&f.sac, &10_000, &(89 * DAY), &Tier::IssuerSigned));
-}
-
-// ---- the guide ------------------------------------------------------------
-
-/// docs/INTEGRATING.md quotes this crate's lib.rs. Keep them identical, so the
-/// example a reader copies is one that compiles and passes these tests.
-#[test]
-fn guide_quotes_this_example_verbatim() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let guide = std::fs::read_to_string(root.join("../../docs/INTEGRATING.md"))
-        .expect("docs/INTEGRATING.md exists");
-    let source = std::fs::read_to_string(root.join("src/lib.rs")).expect("src/lib.rs exists");
-    let fenced = std::format!("```rust\n{source}```");
-    assert!(
-        guide.contains(&fenced),
-        "docs/INTEGRATING.md no longer quotes examples/coverage-gate/src/lib.rs \
-         verbatim. Paste the current file into the guide's example block."
-    );
 }

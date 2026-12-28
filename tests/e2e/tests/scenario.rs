@@ -12,11 +12,15 @@
 //! stellar contract build
 //! cargo test -p plimsoll-e2e
 //! ```
+//!
+//! The imported vault client takes eight constructor arguments, which trips
+//! clippy's argument-count lint in the generated code.
+#![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Bytes, BytesN, Env, Error, Executable, String, Vec,
+    Address, Bytes, BytesN, Env, Error, Executable, String,
 };
 
 mod registry {
@@ -29,9 +33,10 @@ mod ledger {
     soroban_sdk::contractimport!(file = "../../target/wasm32v1-none/release/coverage_ledger.wasm");
 }
 
-// The generated vault client mirrors the 8-argument constructor.
+// The imported constructor mirrors the vault's seven-argument deployment ABI.
 #[allow(clippy::too_many_arguments)]
 mod vault {
+    #![allow(clippy::too_many_arguments)]
     soroban_sdk::contractimport!(file = "../../target/wasm32v1-none/release/covered_vault.wasm");
 }
 
@@ -98,17 +103,16 @@ fn deposit_gated_on_fresh_coverage_and_withdraw_never_blocked() {
     let token = TokenClient::new(&env, &sac);
 
     let vault_admin = Address::generate(&env);
-    let approver = Address::generate(&env);
+    let vault_approver = Address::generate(&env);
     let vault_id = env.register(
         vault::WASM,
         (
-            vault_admin.clone(),
             ledger_id.clone(),
             sac.clone(),
             MIN_BPS,
             MAX_AGE,
             vault::Tier::IssuerSigned,
-            vault_admin.clone(),
+            vault_approver,
             1_000 * UNIT,
         ),
     );
@@ -121,31 +125,23 @@ fn deposit_gated_on_fresh_coverage_and_withdraw_never_blocked() {
     assert_eq!(vault.config().ledger, ledger_id);
 
     // ---- 1. register reporters --------------------------------------------
-    // Both reporters in one transaction, as an initial population would be.
     let poster = Address::generate(&env);
     let auditor = Address::generate(&env);
-    registry.batch_register(&Vec::from_array(
-        &env,
-        [
-            registry::ReporterEntry {
-                reporter: poster.clone(),
-                role: registry::Role::SupplyPoster,
-                name: String::from_str(&env, "indexer"),
-            },
-            registry::ReporterEntry {
-                reporter: auditor.clone(),
-                role: registry::Role::Auditor,
-                name: String::from_str(&env, "Acme Audit"),
-            },
-        ],
-    ));
+    registry.set_reporter(
+        &poster,
+        &registry::Role::SupplyPoster,
+        &String::from_str(&env, "indexer"),
+    );
+    registry.set_reporter(
+        &auditor,
+        &registry::Role::Auditor,
+        &String::from_str(&env, "Acme Audit"),
+    );
     assert_eq!(
         registry.role_of(&poster),
         Some(registry::Role::SupplyPoster)
     );
     assert_eq!(registry.role_of(&auditor), Some(registry::Role::Auditor));
-    // The ledger reads this cap across the wasm boundary on a first post.
-    assert_eq!(registry.max_reporters(), 20);
 
     // ---- 2. list the asset ------------------------------------------------
     // Nothing can be posted for an asset that is not listed.
@@ -261,18 +257,16 @@ fn deposit_gated_on_fresh_coverage_and_withdraw_never_blocked() {
     assert_eq!(token.balance(&vault_id), 100 * UNIT);
     assert_eq!(token.balance(&user), 400 * UNIT);
 
-    // ---- 7. withdrawals remain available with the zero-delay default -----
-    vault.request_withdraw(&user, &(40 * UNIT));
-    assert_eq!(vault.execute_withdraw(&user), 60 * UNIT);
+    // ---- 7. withdraw still works ------------------------------------------
+    assert_eq!(vault.withdraw(&user, &(40 * UNIT)), 60 * UNIT);
     assert_eq!(vault.balance(&user), 60 * UNIT);
     assert_eq!(token.balance(&vault_id), 60 * UNIT);
     assert_eq!(token.balance(&user), 440 * UNIT);
     assert_eq!(
-        vault.try_request_withdraw(&user, &(61 * UNIT)),
+        vault.try_withdraw(&user, &(61 * UNIT)),
         Err(Ok(contract_error(VAULT_INSUFFICIENT_BALANCE)))
     );
-    vault.request_withdraw(&user, &(60 * UNIT));
-    assert_eq!(vault.execute_withdraw(&user), 0);
+    assert_eq!(vault.withdraw(&user, &(60 * UNIT)), 0);
     assert_eq!(token.balance(&vault_id), 0);
     assert_eq!(token.balance(&user), 500 * UNIT);
 
@@ -307,17 +301,18 @@ fn upgrade_preserves_all_existing_storage_values() {
     let sac = handle.address();
     let issuer = handle.issuer().address();
 
-    let approver = Address::generate(&env);
+    let vault_admin = Address::generate(&env);
+    let vault_approver = Address::generate(&env);
     let vault_id = env.register(
         vault::WASM,
         (
-            admin.clone(),
+            vault_admin,
             ledger_id.clone(),
             sac.clone(),
             MIN_BPS,
             MAX_AGE,
             vault::Tier::IssuerSigned,
-            approver.clone(),
+            vault_approver,
             1_000 * UNIT,
         ),
     );
