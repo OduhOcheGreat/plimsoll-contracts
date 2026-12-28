@@ -1,5 +1,5 @@
 {
-  "_comment": "CPU instruction and memory ceilings for the coverage-ledger calls that matter on other contracts' hot paths. Measured natively by the resource-budget tests in contracts/coverage-ledger/src/test.rs, with about 20% headroom. Raise a ceiling deliberately, in the commit that needs the room, so growth is argued for rather than absorbed. post_reserve re-baselined 2026-12-23 after repairing the corrupted baseline: the call now validates through one shared path and records a registry outcome, a per-asset reporter cap and a coverage history snapshot, measuring 616409 CPU / 183006 bytes.",
+  "_comment": "CPU instruction and memory ceilings for the coverage-ledger calls that matter on other contracts' hot paths. Measured natively by the resource-budget tests in contracts/coverage-ledger/src/test.rs, with about 20% headroom. Raise a ceiling deliberately, in the commit that needs the room, so growth is argued for rather than absorbed.",
   "functions": {
     "is_covered": {
       "cpu_instructions": 155000,
@@ -10,8 +10,8 @@
       "memory_bytes": 189000
     },
     "post_reserve": {
-      "cpu_instructions": 740000,
-      "memory_bytes": 220000
+      "cpu_instructions": 372000,
+      "memory_bytes": 179000
     }
   }
 }

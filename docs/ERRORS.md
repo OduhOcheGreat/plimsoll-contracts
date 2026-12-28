@@ -128,9 +128,20 @@ when several apply the caller sees the first:
 | Function | Order checked |
 | --- | --- |
 | `list_asset` | `NotAStellarAsset` (not a SAC), `AlreadyListed`, `NotAStellarAsset` (SAC name has no issuer) |
-| `post_supply` | auth, `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `StaleLedger` |
-| `post_reserve` | auth, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` |
-| `snapshot_coverage` | `AssetNotListed`, `NoCoverage` |
+| `post_supply` | auth, `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `FutureLedger`, `StaleLedger` |
+| `post_supply` | auth, `Paused`, `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `InvalidHash`, `FutureLedger`, `LedgerTooOld`, `StaleLedger` |
+| `post_reserve` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidHash`, `InvalidUri`, `UriTooShort`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `RateLimited`, `TooManyReporters`, `TooManyReportersPerAsset` |
+| `set_supply_feed` | auth, `AssetNotListed`, `InvalidFeedKey` |
+| `clear_supply_feed` | auth, `AssetNotListed` |
+| `is_covered_at` | `FutureLedger`, `Paused` |
+| `get_coverage_snapshot` | `FutureLedger` |
+| `post_reserve` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `ReporterOnProbation`, `InvalidAmount`, `InvalidUri`, `UriTooShort`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters`, `TooManyReportersPerAsset` |
+| `batch_post_report` | auth, `Paused`, `EmptyBatch`, then the per-entry `post_reserve` checks; any failure reverts the whole batch |
+| `amend_report` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `ReporterOnProbation`, `InvalidAmount`, `InvalidUri`, `UriTooShort`, `ImplausibleAmount`, `NoReportToAmend`, `AmendmentWindowExpired` |
+| `set_min_doc_uri_len` | auth, `InvalidUri` (above `MAX_URI_LEN`) |
+| `retract_reserve` | auth, `AssetNotListed`, `NotReporter`, `NoReportToRetract` |
+| `enable_native_supply` | auth, `AssetNotListed` |
+| `post_reserves` | auth, `EmptyBatch`, then the `post_reserve` order for each entry in order |
 
 ### 1 `NotAStellarAsset`
 
@@ -218,14 +229,15 @@ when several apply the caller sees the first:
 
 ### 10 `StaleReport`
 
-- **Raised by:** `post_reserve`.
+- **Raised by:** `post_reserve`, `batch_post_report`.
 - **Cause:** `as_of` is not later than the `as_of` of this reporter's stored
   report at this tier. Staleness is per reporter: another reporter's report,
   however recent, never causes it. A retried submission whose first attempt
-  succeeded also lands here.
+  succeeded also lands here. Within the amendment window, use `amend_report`
+  to correct the figure instead of restating it.
 - **Remedy:** Check `get_reports(sac)` for your existing report. If it is
   there, your figure is already on chain. Restating needs a later `as_of`
-  than the one you posted before.
+  than the one you posted before, or `amend_report` before the window closes.
 
 ### 11 `InvalidUri`
 
@@ -264,12 +276,118 @@ when several apply the caller sees the first:
 
 ### 16 `NoCoverage`
 
-- **Raised by:** `snapshot_coverage`.
-- **Cause:** `coverage(sac, min_tier)` returned `None`: there is no supply
-  snapshot, or no counting report at `min_tier` or above. There is no coverage
-  view to freeze.
-- **Remedy:** Post supply and a qualifying reserve report first, or call
-  `snapshot_coverage` with a lower `min_tier` when a weaker report exists.
+- **Raised by:** `execute_upgrade`, `cancel_upgrade`.
+- **Cause:** Nothing is awaiting execution. The proposal was never made, was
+  already executed, or was cancelled. A new proposal also replaces the old
+  one, so only the latest hash is ever pending.
+- **Remedy:** Read `pending_upgrade()`. If it is `None`, call
+  `propose_upgrade(wasm_hash)` and wait `UPGRADE_DELAY_LEDGERS` before
+  executing.
+
+### 15 `UpgradeDelayNotElapsed`
+
+- **Raised by:** `execute_upgrade`.
+- **Cause:** The pending proposal's `executable_at_ledger` has not been
+  reached yet. The delay is `UPGRADE_DELAY_LEDGERS` ledgers from the proposal.
+- **Remedy:** Wait until the current ledger sequence is at least
+  `pending_upgrade().executable_at_ledger`, then execute. Watching
+  `upgrade_proposed` is the intended signal to raise an alarm before that
+  ledger closes.
+
+### 20 `Paused`
+
+- **Raised by:** `post_supply`, `post_reserve`, `is_covered`.
+- **Cause:** An admin called `pause()` and has not called `unpause()` yet.
+  Pausing stops new figures from being recorded and stops `is_covered` from
+  answering, so a consumer never reads a pause as an under-backed asset.
+- **Remedy:** Nothing is wrong with the caller's request. Wait for the admin
+  to `unpause()`, or read `is_paused()` and `coverage_status(...)` first and
+  show the paused state in the UI. `coverage`, `get_supply`, `get_reports`
+  and `coverage_status` keep working while paused.
+
+### 22 `LedgerTooOld`
+
+- **Raised by:** `post_supply(poster, sac, amount, ledger, breakdown_hash)`.
+- **Cause:** `ledger` is more than 720 ledgers behind the current ledger
+  (approximately one hour at Stellar's usual five-second ledger cadence).
+  `post_supply` stores the submission time, so without this sequence bound an
+  old figure could be presented as a fresh snapshot.
+- **Remedy:** Recompute supply from a recent ledger and post its sequence.
+  Exactly 720 ledgers of lag is accepted.
+
+### 23 `NoReportToRetract`
+
+- **Raised by:** `retract_reserve(reporter, sac)`.
+- **Cause:** The authorised reporter has no stored report for the tier their
+  identity currently resolves to. This includes signing with a different
+  reporter address, even when another reporter has a report at that tier.
+- **Remedy:** Sign with the address that posted the report, and confirm the
+  report still exists at the reporter's current tier.
+
+### 24 `TooManyReportersPerAsset`
+
+- **Raised by:** `post_reserve`.
+- **Cause:** the asset already holds reports from
+  `reporter-registry.max_reporters()` distinct reporters, and this reporter
+  has no report for it at any tier. The default is 20. Before failing, the
+  ledger drops the entries of reporters who no longer count (revoked, or
+  moved to another role) at every tier, so this error means the cap is full
+  of reporters that still count. The asset's issuer occupies a slot like
+  anyone else, and a v0.1 report counts until its tier is migrated.
+- **Remedy:** A reporter already speaking for the asset can keep posting new
+  figures. A new reporter needs a maintainer to revoke one of the reporters
+  holding a slot, or to raise the cap with
+  `reporter-registry.set_max_reporters(n)`. With the default cap this error is
+  unreachable, because the per-tier caps allow at most twelve entries per
+  asset and `TooManyReporters` is checked first.
+### 26 `NoReportToAmend`
+
+- **Raised by:** `amend_report`.
+- **Cause:** The caller has no stored report for this asset at the tier their
+  current identity resolves to.
+- **Remedy:** Post a report with `post_reserve` first; `amend_report` only
+  corrects an existing report and never creates one.
+
+### 27 `AmendmentWindowExpired`
+
+- **Raised by:** `amend_report`.
+- **Cause:** More than `REPORT_AMENDMENT_WINDOW_SECS` (3,600 seconds) have
+  passed since the report's `posted_at`. The window is anchored to the
+  original posting time and does not restart on a correction.
+- **Remedy:** Post a fresh report with a later `as_of`; the expired report
+  remains in force until then.
+
+### 28 `EmptyBatch`
+
+- **Raised by:** `batch_post_report`.
+- **Cause:** The list of reports is empty, so the call would do nothing.
+- **Remedy:** Pass at least one `ReportPost`. A single report can use
+  `post_reserve`.
+
+### 29 `ReporterOnProbation`
+
+- **Raised by:** `post_reserve`, `batch_post_report`, `amend_report`,
+  `can_post_report`.
+- **Cause:** The registry has a non-zero probation period configured and the
+  reporter's `added_at` is less than that many seconds ago. New auditors and
+  transcribers may not publish reserve figures until probation ends; the
+  issuer account and its delegate are exempt, and supply posters can keep
+  posting supply snapshots.
+- **Remedy:** Wait until `current timestamp >= added_at + probation_period()`,
+  then post again. Read `is_on_probation(reporter)` on the registry to check.
+
+### 20 `UriTooShort`
+
+- **Raised by:** `post_reserve`.
+- **Cause:** `doc_uri` is non-empty but shorter than the configured minimum,
+  `min_doc_uri_len()`, which is 10 bytes until an admin changes it. It exists
+  to refuse placeholders such as `TODO` that would otherwise look like a
+  source document.
+- **Remedy:** Post the real location of the document. If the scheme genuinely
+  needs fewer bytes, ask the maintainer to lower the floor with
+  `set_min_doc_uri_len` (`0` disables it, and an empty URI is then still
+  `InvalidUri`). `doc_hash` is what proves the content, so a stable, short
+  link is fine.
 
 ### 26 `InvalidHash`
 
